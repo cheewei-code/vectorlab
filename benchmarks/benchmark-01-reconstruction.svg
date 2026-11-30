@@ -1,0 +1,61 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 1280" role="img" aria-labelledby="title">
+  <title id="title">Person using a tablet in front of a browser window</title>
+  <defs>
+    <rect id="browser-outline" x="180" y="341" width="894" height="715" rx="64"/>
+    <clipPath id="foreground-above-bottom">
+      <path d="M0 0H1280V1056H0Z"/>
+    </clipPath>
+    <clipPath id="front-bottom-edge">
+      <path d="M0 1046H1280V1280H0Z"/>
+    </clipPath>
+  </defs>
+  <g fill="#fcfcfc" stroke="#292827" stroke-linecap="round" stroke-linejoin="round">
+    <g id="browser" stroke-width="18">
+      <use href="#browser-outline"/>
+      <path d="M181 456H1073" fill="none" stroke-width="16"/>
+      <g fill="#292827" stroke="none">
+        <circle cx="250" cy="401" r="17.4"/>
+        <circle cx="306" cy="401" r="17.4"/>
+        <circle cx="363" cy="401" r="17.4"/>
+      </g>
+    </g>
+    <g id="foreground" clip-path="url(#foreground-above-bottom)">
+      <g id="shirt" stroke-width="14">
+        <path id="shirt-fill" d="M309 1056C280 1038 267 994 272 921C277 825 299 751 342 707C375 675 432 652 469 639C484 610 497 590 521 591L653 628C669 639 682 649 689 663C714 671 735 681 753 692L918 919C942 958 942 1031 905 1056Z" stroke="none"/>
+        <path id="shoulder-seams" d="M309 1056C280 1038 267 994 272 921C277 825 299 751 342 707C375 675 432 652 469 639M689 663C714 671 735 681 753 692" fill="none"/>
+        <path d="M410 750C435 780 448 826 444 887M741 908L748 1054M304 946C331 915 378 897 419 905" fill="none" stroke-width="12"/>
+      </g>
+      <g id="head" stroke-width="13">
+        <path id="neck-and-face" d="M519 606C531 577 532 545 532 518C503 519 483 496 482 469C480 448 490 428 508 421C526 414 547 425 557 449C577 398 604 381 617 332C655 348 716 365 760 368C777 397 778 427 772 457C762 506 753 549 729 583C707 613 678 628 645 625C649 661 642 687 620 718C599 677 547 643 519 606Z"/>
+        <path id="jaw" d="M574 575C595 605 621 622 650 624" fill="none" stroke-width="12"/>
+        <path id="hair" d="M481 444C455 416 459 368 475 336C490 304 516 280 543 275C565 244 595 227 629 227C675 226 708 247 741 276C757 290 775 296 792 296C816 296 821 314 809 332L801 348C819 391 809 429 778 451C779 420 766 395 759 378C713 387 665 375 621 343C617 382 599 404 582 421C570 433 567 443 561 454C558 459 552 457 550 451C543 434 529 425 515 427C501 428 491 438 487 452Z" fill="#292827" stroke="none"/>
+        <g id="face-details" fill="none" stroke-width="11">
+          <path d="M515 454C526 454 533 461 536 475M630 427C641 421 660 423 673 431M725 440C735 435 747 437 754 443M697 496C697 510 703 521 698 527C695 531 690 532 684 532M645 555C658 568 677 572 691 564"/>
+        </g>
+        <g id="eyes" fill="#292827" stroke="none">
+          <ellipse cx="648" cy="478" rx="11" ry="14.5" transform="rotate(13 648 478)"/>
+          <ellipse cx="730" cy="487" rx="10" ry="13" transform="rotate(16 730 487)"/>
+        </g>
+      </g>
+      <g id="collar" stroke-width="13">
+        <path d="M522 591C499 588 487 611 472 632Q468 638 472 646C485 675 502 700 518 719Q523 725 531 718L560 691Q565 686 571 684" fill="none"/>
+        <path d="M656 626C680 642 695 670 696 704Q697 720 688 714L660 696Q655 692 651 695L634 704" fill="none"/>
+        <path d="M620 718Q625 733 627 757" fill="none"/>
+      </g>
+      <g id="pointing-arm" stroke-width="13">
+        <path id="pointing-hand" d="M488 878C530 857 551 816 573 791C597 758 632 751 667 757C690 760 712 765 725 774C729 784 717 791 702 791L640 786C655 794 672 807 664 820C660 829 655 832 648 832C649 841 641 851 629 854C627 869 616 879 603 875L596 871C590 882 579 891 566 896C549 914 538 936 516 954C499 931 491 907 488 878Z"/>
+        <path d="M621 809C633 817 644 825 648 832M606 832C615 839 625 847 629 854M599 860Q598 867 595 873" fill="none" stroke-width="10"/>
+        <path id="pointing-cuff" d="M371 951C398 921 445 884 470 874C480 870 487 872 488 881C491 922 506 956 539 977C510 1006 473 1036 430 1056"/>
+        <path id="cuff-return" d="M532 938C537 952 541 966 539 977" fill="none" stroke-width="11"/>
+      </g>
+      <path id="tablet" d="M781 678H977C997 678 1005 688 999 703L873 956C866 971 856 976 837 976H665C648 976 639 967 646 950L738 711C745 689 760 678 781 678Z" stroke-width="14"/>
+      <g id="supporting-hand" stroke-width="13">
+        <path d="M787 979C775 998 768 1018 777 1038Q783 1051 796 1056H900C925 1043 936 1019 935 986Q935 965 925 948L879 927L854 974Z"/>
+        <path d="M842 976C854 994 875 1000 892 993C905 988 916 974 926 953C940 931 953 914 962 891C974 862 962 840 941 827C925 817 906 811 890 811C873 810 862 822 871 832C874 835 878 837 882 838C864 832 851 837 849 849C848 856 852 863 860 866C846 862 838 870 840 881C841 887 845 890 850 893C838 891 834 899 839 909Q840 913 844 918C851 926 865 932 875 941L861 964Q853 975 842 976Z"/>
+        <path d="M882 838C898 842 915 851 928 860M860 866C876 872 895 881 911 889M850 893C863 901 880 910 894 917" fill="none" stroke-width="13"/>
+      </g>
+    </g>
+    <use id="front-bottom-rim" href="#browser-outline" fill="none" stroke-width="18"
+         clip-path="url(#front-bottom-edge)"/>
+  </g>
+</svg>

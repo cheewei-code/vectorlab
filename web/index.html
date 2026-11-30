@@ -1,0 +1,72 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>VectorLab · Image to SVG</title>
+  <link rel="stylesheet" href="/style.css">
+  <script src="/app.js" defer></script>
+</head>
+<body>
+  <header class="masthead">
+    <div class="brand"><span class="mark" aria-hidden="true">◇</span>VectorLab</div>
+    <span class="mast-label">Image to SVG</span>
+  </header>
+  <main>
+    <div class="intro">
+      <h1>Vector workspace</h1>
+      <p>Turn an illustration into editable vector artwork.</p>
+    </div>
+    <div class="workspace">
+      <aside class="controls" aria-label="Conversion settings">
+        <section>
+          <h2>Source image</h2>
+          <label class="drop" id="drop" for="file">
+            <span class="upload-icon" aria-hidden="true">↑</span>
+            <strong>Drop an image here</strong>
+            <span>or <u>choose a file</u></span>
+            <small>PNG, JPEG, WebP · up to 16 MB</small>
+          </label>
+          <input type="file" id="file" accept="image/png,image/jpeg,image/webp">
+          <p id="filename" class="filename">No image selected</p>
+          <button type="button" id="sample" class="text-button">Use example illustration</button>
+        </section>
+        <section>
+          <h2><label for="connection">Connection</label></h2>
+          <select id="connection" aria-describedby="connection-note" disabled></select>
+          <p id="connection-note" class="hint">Loading connections…</p>
+        </section>
+        <button type="button" id="generate" class="primary" disabled>Generate SVG <span aria-hidden="true">→</span></button>
+        <p id="status" role="status" aria-live="polite"></p>
+      </aside>
+      <div class="results">
+        <div class="results-toolbar">
+          <h2>Preview</h2>
+          <div class="zoom" aria-label="Preview zoom">
+            <button type="button" id="zoom-out" aria-label="Zoom out">−</button>
+            <button type="button" id="zoom-reset" aria-label="Reset zoom">100%</button>
+            <button type="button" id="zoom-in" aria-label="Zoom in">+</button>
+          </div>
+        </div>
+        <div class="canvas-grid">
+          <figure>
+            <figcaption><span>Original</span><span id="dimensions">Raster</span></figcaption>
+            <div class="canvas"><img id="original" alt="Source illustration" hidden><p id="original-empty">Choose an image to begin</p></div>
+          </figure>
+          <figure>
+            <figcaption><span>Vector output</span><span id="filesize">SVG</span></figcaption>
+            <div class="canvas"><img id="vector" alt="Generated vector illustration" hidden><p id="vector-empty">Your SVG preview will appear here</p></div>
+          </figure>
+        </div>
+        <div class="output-toolbar">
+          <span id="vector-count">Output details will appear here</span>
+          <div>
+            <button type="button" id="copy" disabled>Copy SVG</button>
+            <a id="download" aria-disabled="true" tabindex="-1">Download SVG <span aria-hidden="true">↓</span></a>
+          </div>
+        </div>
+      </div>
+    </div>
+  </main>
+</body>
+</html>

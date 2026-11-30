@@ -1,0 +1,136 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "VectorLab scene",
+  "description": "Editable vector geometry in source-image pixels. Layers paint back to front.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["version", "width", "height", "layers"],
+  "properties": {
+    "version": { "const": 1 },
+    "width": { "$ref": "#/$defs/dimension" },
+    "height": { "$ref": "#/$defs/dimension" },
+    "title": { "type": "string", "minLength": 1, "maxLength": 200 },
+    "definitions": {
+      "type": "object",
+      "propertyNames": { "$ref": "#/$defs/id" },
+      "additionalProperties": { "$ref": "#/$defs/geometry" }
+    },
+    "clips": {
+      "type": "object",
+      "propertyNames": { "$ref": "#/$defs/id" },
+      "additionalProperties": {
+        "type": "array", "minItems": 1,
+        "items": { "$ref": "#/$defs/geometry" }
+      }
+    },
+    "layers": {
+      "type": "array", "minItems": 1,
+      "items": { "$ref": "#/$defs/node" }
+    }
+  },
+  "$defs": {
+    "dimension": { "type": "integer", "minimum": 1, "maximum": 100000 },
+    "coord": { "type": "number", "minimum": -1000000, "maximum": 1000000 },
+    "length": { "type": "number", "minimum": 0, "maximum": 1000000 },
+    "id": { "type": "string", "pattern": "^[A-Za-z][A-Za-z0-9_-]{0,63}$" },
+    "paint": {
+      "type": "string",
+      "pattern": "^(none|#[0-9a-fA-F]{6})$"
+    },
+    "style": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "fill": { "$ref": "#/$defs/paint" },
+        "stroke": { "$ref": "#/$defs/paint" },
+        "stroke-width": { "$ref": "#/$defs/length" },
+        "stroke-linecap": { "enum": ["butt", "round", "square"] },
+        "stroke-linejoin": { "enum": ["miter", "round", "bevel"] },
+        "fill-rule": { "enum": ["nonzero", "evenodd"] },
+        "opacity": { "type": "number", "minimum": 0, "maximum": 1 }
+      }
+    },
+    "node": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "id": { "$ref": "#/$defs/id" },
+        "style": { "$ref": "#/$defs/style" },
+        "clip": { "$ref": "#/$defs/id" },
+        "rotate": {
+          "description": "Angle in degrees, pivot x, pivot y.",
+          "type": "array", "minItems": 3, "maxItems": 3,
+          "items": { "$ref": "#/$defs/coord" }
+        },
+        "children": {
+          "type": "array", "minItems": 1,
+          "items": { "$ref": "#/$defs/node" }
+        },
+        "geometry": { "$ref": "#/$defs/geometry" },
+        "ref": { "$ref": "#/$defs/id" }
+      },
+      "oneOf": [
+        { "required": ["children"] },
+        { "required": ["geometry"] },
+        { "required": ["ref"] }
+      ]
+    },
+    "geometry": {
+      "oneOf": [
+        {
+          "type": "object", "additionalProperties": false,
+          "required": ["type", "x", "y", "width", "height"],
+          "properties": {
+            "type": { "const": "rect" },
+            "x": { "$ref": "#/$defs/coord" },
+            "y": { "$ref": "#/$defs/coord" },
+            "width": { "$ref": "#/$defs/length" },
+            "height": { "$ref": "#/$defs/length" },
+            "rx": { "$ref": "#/$defs/length" },
+            "ry": { "$ref": "#/$defs/length" }
+          }
+        },
+        {
+          "type": "object", "additionalProperties": false,
+          "required": ["type", "cx", "cy", "r"],
+          "properties": {
+            "type": { "const": "circle" },
+            "cx": { "$ref": "#/$defs/coord" },
+            "cy": { "$ref": "#/$defs/coord" },
+            "r": { "$ref": "#/$defs/length" }
+          }
+        },
+        {
+          "type": "object", "additionalProperties": false,
+          "required": ["type", "cx", "cy", "rx", "ry"],
+          "properties": {
+            "type": { "const": "ellipse" },
+            "cx": { "$ref": "#/$defs/coord" },
+            "cy": { "$ref": "#/$defs/coord" },
+            "rx": { "$ref": "#/$defs/length" },
+            "ry": { "$ref": "#/$defs/length" }
+          }
+        },
+        {
+          "type": "object", "additionalProperties": false,
+          "required": ["type", "x1", "y1", "x2", "y2"],
+          "properties": {
+            "type": { "const": "line" },
+            "x1": { "$ref": "#/$defs/coord" },
+            "y1": { "$ref": "#/$defs/coord" },
+            "x2": { "$ref": "#/$defs/coord" },
+            "y2": { "$ref": "#/$defs/coord" }
+          }
+        },
+        {
+          "type": "object", "additionalProperties": false,
+          "required": ["type", "d"],
+          "properties": {
+            "type": { "const": "path" },
+            "d": { "type": "string", "pattern": "^[Mm][MmZzLlHhVvCcSsQqTtAa0-9Ee.,+\\- \\t\\r\\n]+$" }
+          }
+        }
+      ]
+    }
+  }
+}
