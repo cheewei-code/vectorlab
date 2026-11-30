@@ -184,8 +184,15 @@ already in use.
 
 ### Add AI connections
 
-Create a local JSON file with whichever connections you want. This example shows
-the supported types. Replace the model names with vision-capable models available
+Click **Settings** next to **Connection**. Select **Codex CLI**, **OpenAI-compatible
+API**, or **Claude API**, then click **Save connection**. The new connection is
+selected immediately. VectorLab saves it in the local `connections.json` file and
+loads it the next time the app starts. Changes made in Settings take effect
+without restarting. For API connections, enter the name of the key variable
+available in the shell running VectorLab. Key values stay out of the app.
+
+You can also edit the connection file manually, for example to add a custom
+command. Replace the example model names with vision-capable models available
 to your setup and remove entries you do not use.
 
 ```json
@@ -242,6 +249,5 @@ Start or restart VectorLab with that file:
   one scene JSON object to stdout and exit successfully within four minutes.
   It can use any agent that can read the image and return that format.
 
-The page lists connections loaded at startup. It validates and renders the
-returned scene locally. Automatic visual review is still pending, so use the
+The app validates and renders the returned scene locally. Automatic visual review is still pending, so use the
 side-by-side preview to check the output before exporting.

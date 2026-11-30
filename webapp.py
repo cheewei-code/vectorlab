@@ -4,20 +4,24 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from io import BytesIO
 import json
 from pathlib import Path
-from threading import BoundedSemaphore
+from tempfile import NamedTemporaryFile
+from threading import BoundedSemaphore, Lock
 from urllib.parse import parse_qs, urlsplit
+from uuid import uuid4
 import xml.etree.ElementTree as ET
 
 from jsonschema import ValidationError
 from PIL import Image, ImageOps, UnidentifiedImageError
 
-from providers import ProviderError, generate_scene, load_connections
+from providers import ProviderError, generate_scene, load_connections, validate_connections
 from scene import render_scene
 from vectorlab import smart, trace
 
 ROOT = Path(__file__).resolve().parent
 MAX_UPLOAD = 16 * 1024 * 1024
 MAX_PIXELS = 8_000_000
+MAX_SETTINGS = 8192
+EDITABLE_TYPES = {"codex", "anthropic", "openai-compatible"}
 STATIC = {
     "/": ("web/index.html", "text/html; charset=utf-8"),
     "/style.css": ("web/style.css", "text/css; charset=utf-8"),
@@ -63,6 +67,8 @@ class Handler(BaseHTTPRequestHandler):
                 *({"id": identifier, "label": config["label"], "detail": "AI reconstruction"}
                   for identifier, config in self.server.connections.items()),
             ])
+        elif path == "/api/settings":
+            self.send_json(200, self.connection_settings())
         elif path in STATIC:
             filename, mime = STATIC[path]
             self.send_data(200, mime, (ROOT / filename).read_bytes())
@@ -73,6 +79,9 @@ class Handler(BaseHTTPRequestHandler):
         if not self.local_request():
             return
         target = urlsplit(self.path)
+        if target.path == "/api/settings":
+            self.update_settings()
+            return
         if target.path != "/api/generate":
             self.send_json(404, {"error": "Page not found."})
             return
@@ -84,18 +93,68 @@ class Handler(BaseHTTPRequestHandler):
             self.send_json(413, {"error": "Choose an image up to 16 MB."})
             return
         connection = parse_qs(target.query).get("connection", [""])[0]
-        if connection not in {"trace", "smart"} and connection not in self.server.connections:
+        config = self.server.connections.get(connection)
+        if connection not in {"trace", "smart"} and config is None:
             self.send_json(400, {"error": "Choose a configured connection."})
             return
         if not self.server.slots.acquire(blocking=False):
             self.send_json(429, {"error": "VectorLab is busy. Try again shortly."})
             return
         try:
-            self.generate(connection, self.rfile.read(length))
+            self.generate(connection, config, self.rfile.read(length))
         finally:
             self.server.slots.release()
 
-    def generate(self, connection, data):
+    def connection_settings(self):
+        return [
+            {"id": identifier, **{
+                key: config[key] for key in ("type", "label", "url", "model", "key_env")
+                if key in config
+            }}
+            for identifier, config in self.server.connections.items()
+        ]
+
+    def update_settings(self):
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+            if self.headers.get_content_type() != "application/json" or not 0 < length <= MAX_SETTINGS:
+                raise ValueError("Invalid connection settings request.")
+            data = json.loads(self.rfile.read(length))
+            if not isinstance(data, dict) or data.get("action") not in ("save", "remove"):
+                raise ValueError("Choose to save or remove a connection.")
+            identifier = data.get("id")
+            if identifier is not None and not isinstance(identifier, str):
+                raise ValueError("Invalid connection ID.")
+            with self.server.settings_lock:
+                updated = self.server.connections.copy()
+                if identifier is not None and (identifier not in updated or updated[identifier]["type"] == "command"):
+                    raise ValueError("This connection cannot be changed here.")
+                if data["action"] == "remove":
+                    if identifier is None:
+                        raise ValueError("Choose a connection to remove.")
+                    del updated[identifier]
+                else:
+                    identifier = identifier or uuid4().hex
+                    incoming = data.get("connection")
+                    if not isinstance(incoming, dict) or incoming.get("type") not in EDITABLE_TYPES:
+                        raise ValueError("Choose a supported connection type.")
+                    if not all(isinstance(value, str) for value in incoming.values()):
+                        raise ValueError("Settings fields must be text.")
+                    fields = ("type", "label", "model") if incoming["type"] == "codex" else (
+                        "type", "label", "url", "model", "key_env")
+                    updated[identifier] = {key: incoming[key].strip() for key in fields if incoming.get(key, "").strip()}
+                    validate_connections(updated)
+                save_connections(self.server.connections_path, updated)
+                self.server.connections = updated
+        except (ValueError, TypeError, RecursionError) as error:
+            self.send_json(400, {"error": str(error)})
+            return
+        except OSError:
+            self.send_json(500, {"error": "VectorLab could not write the local connections file."})
+            return
+        self.send_json(200, {"id": identifier, "connections": self.connection_settings()})
+
+    def generate(self, connection, config, data):
         try:
             with Image.open(BytesIO(data), formats=["PNG", "JPEG", "WEBP"]) as source:
                 if source.width * source.height > MAX_PIXELS:
@@ -113,7 +172,7 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 normalized = BytesIO()
                 image.save(normalized, "PNG")
-                scene = generate_scene(self.server.connections[connection], normalized.getvalue(), *image.size)
+                scene = generate_scene(config, normalized.getvalue(), *image.size)
                 svg = render_scene(scene)
         except ProviderError as error:
             self.send_json(502, {"error": str(error)})
@@ -124,17 +183,32 @@ class Handler(BaseHTTPRequestHandler):
         self.send_data(200, "image/svg+xml", svg.encode())
 
 
+def save_connections(path, connections):
+    with NamedTemporaryFile(mode="w", dir=path.parent, encoding="utf-8", delete=False) as file:
+        temporary = Path(file.name)
+        try:
+            json.dump(connections, file, indent=2)
+            file.write("\n")
+            file.close()
+            temporary.replace(path)
+        finally:
+            temporary.unlink(missing_ok=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--port", type=int, default=8765)
     parser.add_argument("--connections", type=Path, help="Trusted local JSON connection configuration")
     args = parser.parse_args()
     try:
-        connections = load_connections(args.connections)
+        connections_path = args.connections or ROOT / "connections.json"
+        connections = load_connections(connections_path) if args.connections or connections_path.exists() else {}
         server = ThreadingHTTPServer(("127.0.0.1", args.port), Handler)
     except (OSError, ValueError, TypeError) as error:
         parser.error(str(error))
     server.connections = connections
+    server.connections_path = connections_path
+    server.settings_lock = Lock()
     server.slots = BoundedSemaphore(2)
     with server:
         print(f"VectorLab is running at http://127.0.0.1:{server.server_port}", flush=True)

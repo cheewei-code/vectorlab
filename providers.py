@@ -26,9 +26,10 @@ class NoRedirect(HTTPRedirectHandler):
 
 
 def load_connections(path):
-    if path is None:
-        return {}
-    connections = json.loads(path.read_text(encoding="utf-8"))
+    return validate_connections(json.loads(path.read_text(encoding="utf-8")))
+
+
+def validate_connections(connections):
     if not isinstance(connections, dict):
         raise ValueError("connections file must map connection IDs to settings")
     for identifier, config in connections.items():
