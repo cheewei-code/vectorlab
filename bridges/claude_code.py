@@ -1,8 +1,11 @@
 """VectorLab custom-agent bridge for the Claude Code CLI.
 
 Uses the `claude` login on this machine (a claude.ai subscription or an API key),
-so no ANTHROPIC_API_KEY is needed. VectorLab sends {image, width, height, prompt}
-on stdin; this prints one scene JSON document on stdout.
+so no ANTHROPIC_API_KEY is needed. VectorLab sends {task, image, images, width,
+height, prompt} on stdin; this prints one scene JSON document on stdout.
+
+It reads every entry in `images`, so it supports refinement: set "refine": true
+on its connection.
 
 Extra arguments are passed to `claude`, e.g. `--model opus`.
 """
@@ -17,9 +20,13 @@ TIMEOUT = 230  # VectorLab stops the bridge at 240 seconds.
 def main():
     request = json.load(sys.stdin)
     image = Path(request["image"])
+    images = request.get("images") or [{"label": "Source image", "path": str(image)}]
+    listing = "\n".join(f"{index}. {entry['label']}: {entry['path']}"
+                        for index, entry in enumerate(images, 1))
     prompt = (
-        f"Use the Read tool to view the image at {image}. It is {request['width']}x"
-        f"{request['height']} pixels.\n\n{request['prompt']}\n\n"
+        f"Use the Read tool to view each of these images, in order:\n{listing}\n"
+        f"The source canvas is {request['width']}x{request['height']} pixels.\n\n"
+        f"{request['prompt']}\n\n"
         "Reply with the scene JSON object only: no prose and no code fence."
     )
     argv = [

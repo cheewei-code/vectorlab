@@ -182,6 +182,45 @@ both images, zoom in, copy the SVG source, or download the file. Standard Trace
 and Smart Geometry are available offline from the start. Use `--port` if 8765 is
 already in use.
 
+### Navigate the previews
+
+The Original and Vector output previews are linked views of the same image.
+Scrolling, zooming, or panning either one moves both to the same image
+location, even when the two previews are different sizes. Use the **Pan** tool
+to drag the image, or hold Space while dragging in **Select area** mode. Zoom
+runs from 50% to 800% of the fitted size and keeps the viewed location.
+**Fit** resets the zoom and centres the image.
+
+### Refine a selected area
+
+Refinement edits the scene that an AI connection returned. It is unavailable
+for Standard Trace, Smart Geometry, and the example output, because those are
+traced paths with no editable scene.
+
+1. Generate an SVG with an AI connection.
+2. Choose **Select area** and draw a closed outline around the problem on either
+   preview. The outline appears on both previews and stays aligned while you
+   navigate. **Clear selection** removes it. It is never part of the exported SVG.
+3. Adjust the instruction if needed and click **Refine selected area**.
+4. Review the candidate. **Previous** shows the accepted version, and
+   **Highlight changes** marks changed pixels in blue inside the selection and
+   red outside it. The summary names the scene nodes that changed.
+5. **Accept** makes the candidate current. **Undo** then restores the earlier
+   version. **Discard** keeps the current result.
+
+The selected connection receives the original image, a browser render of the
+current SVG, enlarged crops of both around the selection with the outline drawn
+in magenta, the current scene, the selection in source-image pixels, and your
+instruction. Transparent areas are shown as a checkerboard. The revised scene
+is validated and rendered like a generated one. If the request or validation
+fails, the current result stays as it was. Copy and download stay disabled
+while a candidate is waiting for review.
+
+Prompting cannot keep edits inside the selection. Models often edit a whole
+path that only partly lies inside it, so check the red highlight before
+accepting. Refinement edits one area per request, it is not a chat, and history
+resets when you generate again or change the image.
+
 ### Add AI connections
 
 Click **Settings** next to **Connection**. Select **Codex CLI**, **OpenAI-compatible
@@ -244,10 +283,31 @@ Start or restart VectorLab with that file:
   stores variable names. Keep key values out of the file. Generating sends the
   selected image to that provider.
 - **Custom agents** use a trusted executable or wrapper you supply. VectorLab
-  sends a JSON object on stdin with `image` (temporary PNG path), `width`,
-  `height`, and `prompt` (including the scene schema). The wrapper must write
-  one scene JSON object to stdout and exit successfully within four minutes.
-  It can use any agent that can read the image and return that format.
+  sends a JSON object on stdin with `task` (`generate` or `refine`), `image`
+  (temporary PNG path of the source), `images` (a list of `label` and `path`
+  entries in prompt order), `width`, `height`, and `prompt` (including the
+  scene schema). The wrapper must write one scene JSON object to stdout and
+  exit successfully within four minutes. It can use any agent that can read the
+  images and return that format. Bridges written before refinement keep
+  working for generation, because `image` is unchanged. A refinement sends four
+  images, so a custom connection can refine only after its bridge reads every
+  entry in `images` and its connection sets `"refine": true`. Codex, the
+  OpenAI-compatible connections, and the Claude API support refinement without
+  extra settings.
+
+To use a Claude subscription without an API key, run the
+[Claude Code bridge](bridges/claude_code.py) as a custom agent. It needs a
+signed-in `claude` CLI and supports refinement:
+
+```json
+"claude-code": {
+  "label": "Claude (subscription)",
+  "type": "command",
+  "refine": true,
+  "command": ["/absolute/path/to/.venv/bin/python", "/absolute/path/to/bridges/claude_code.py"]
+}
+```
 
 The app validates and renders the returned scene locally. Automatic visual review is still pending, so use the
-side-by-side preview to check the output before exporting.
+side-by-side preview to check the output before exporting. When a reply cannot
+be read, the start and end of it are printed in the terminal running the app.

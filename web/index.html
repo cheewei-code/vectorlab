@@ -45,25 +45,74 @@
       <div class="results">
         <div class="results-toolbar">
           <h2>Preview</h2>
-          <div class="zoom" aria-label="Preview zoom">
-            <button type="button" id="zoom-out" aria-label="Zoom out">−</button>
-            <button type="button" id="zoom-reset" aria-label="Reset zoom">100%</button>
-            <button type="button" id="zoom-in" aria-label="Zoom in">+</button>
+          <div class="preview-tools">
+            <div class="segmented" role="group" aria-label="Preview tool">
+              <button type="button" id="tool-pan" aria-pressed="true" title="Drag to move both previews">
+                <span aria-hidden="true">✋</span> Pan</button>
+              <button type="button" id="tool-select" aria-pressed="false" title="Draw around an area to refine. Hold Space to pan.">
+                <span aria-hidden="true">◌</span> Select area</button>
+            </div>
+            <button type="button" id="clear-selection" class="tool-button" disabled>Clear selection</button>
+            <div class="zoom" role="group" aria-label="Preview zoom">
+              <button type="button" id="zoom-out" aria-label="Zoom out">−</button>
+              <output id="zoom-level" aria-live="polite">100%</output>
+              <button type="button" id="zoom-in" aria-label="Zoom in">+</button>
+              <button type="button" id="zoom-fit" title="Fit the image and reset the view">Fit</button>
+            </div>
           </div>
         </div>
         <div class="canvas-grid">
           <figure>
             <figcaption><span>Original</span><span id="dimensions">Raster</span></figcaption>
-            <div class="canvas"><img id="original" alt="Source illustration" hidden><p id="original-empty">Choose an image to begin</p></div>
+            <div class="canvas" id="original-canvas">
+              <div class="stage" hidden>
+                <img id="original" alt="Source illustration" draggable="false">
+                <svg class="selection-layer" aria-hidden="true"></svg>
+              </div>
+              <p id="original-empty">Choose an image to begin</p>
+            </div>
           </figure>
           <figure>
-            <figcaption><span>Vector output</span><span id="filesize">SVG</span></figcaption>
-            <div class="canvas"><img id="vector" alt="Generated vector illustration" hidden><p id="vector-empty">Your SVG preview will appear here</p></div>
+            <figcaption><span>Vector output <mark id="candidate-badge" hidden>Candidate</mark></span><span id="filesize">SVG</span></figcaption>
+            <div class="canvas" id="vector-canvas">
+              <div class="stage" hidden>
+                <img id="vector" alt="Generated vector illustration" draggable="false">
+                <canvas class="diff-layer" aria-hidden="true" hidden></canvas>
+                <svg class="selection-layer" aria-hidden="true"></svg>
+              </div>
+              <p id="vector-empty">Your SVG preview will appear here</p>
+            </div>
           </figure>
         </div>
+        <section class="refine" aria-label="Refine selected area">
+          <p id="refine-note" class="refine-note" role="status" aria-live="polite"></p>
+          <form id="refine-form" hidden>
+            <label for="refine-instruction">Instruction for the selected area</label>
+            <div class="refine-row">
+              <input id="refine-instruction" maxlength="500" spellcheck="true"
+                     value="Fix this area to match the original image more closely.">
+              <button type="submit" id="refine-button" class="primary compact">Refine selected area</button>
+            </div>
+          </form>
+          <div id="review" class="review" hidden>
+            <p><strong>Candidate revision</strong> <span id="review-detail"></span></p>
+            <p id="review-changes" class="review-changes"></p>
+            <div class="review-actions">
+              <div class="segmented" role="group" aria-label="Compare versions">
+                <button type="button" id="show-candidate" aria-pressed="true">Candidate</button>
+                <button type="button" id="show-previous" aria-pressed="false">Previous</button>
+              </div>
+              <label class="check"><input type="checkbox" id="show-changes" checked> Highlight changes</label>
+              <span class="spacer"></span>
+              <button type="button" id="discard" class="tool-button">Discard</button>
+              <button type="button" id="accept" class="primary compact">Accept</button>
+            </div>
+          </div>
+        </section>
         <div class="output-toolbar">
           <span id="vector-count">Output details will appear here</span>
           <div>
+            <button type="button" id="undo" disabled>Undo</button>
             <button type="button" id="copy" disabled>Copy SVG</button>
             <a id="download" aria-disabled="true" tabindex="-1">Download SVG <span aria-hidden="true">↓</span></a>
           </div>
