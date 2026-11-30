@@ -36,7 +36,9 @@ def render_scene(scene):
 
     def render_layer(parent, layer):
         attributes = dict(layer.get("style", {}))
-        if "id" in layer:
+        # Layer IDs are labels nothing references, so a clash drops the label
+        # instead of rejecting the scene. Definitions and clips stay strict.
+        if "id" in layer and layer["id"] not in identifiers:
             register(layer["id"])
             attributes["id"] = layer["id"]
         if "clip" in layer:
