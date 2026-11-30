@@ -3,7 +3,9 @@ import base64
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
+import sys
 from tempfile import TemporaryDirectory
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
@@ -17,6 +19,10 @@ TIMEOUT = 240
 
 
 class ProviderError(Exception):
+    pass
+
+
+class JSONModeRejected(Exception):
     pass
 
 
@@ -87,6 +93,8 @@ def api_response(url, headers, payload):
         with build_opener(NoRedirect()).open(request, timeout=TIMEOUT) as response:
             data = response.read(REPLY_LIMIT + 1)
     except HTTPError as error:
+        if error.code == 400 and "response_format" in payload:
+            raise JSONModeRejected from error
         raise ProviderError(f"The vision provider returned HTTP {error.code}. Check its model and credentials.") from error
     except (URLError, OSError) as error:
         raise ProviderError("The vision provider could not be reached or timed out.") from error
@@ -146,13 +154,21 @@ def generate_scene(config, png, width, height):
         try:
             if kind == "openai-compatible":
                 headers = {"Authorization": f"Bearer {key}"} if key else {}
-                reply = api_response(config["url"], headers, {
+                payload = {
                     "model": config["model"],
                     "messages": [{"role": "user", "content": [
                         {"type": "text", "text": prompt},
                         {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{encoded}"}},
                     ]}],
-                })
+                    # JSON mode stops local models such as Qwen on Ollama from adding
+                    # prose or invalid JSON. Servers without it reply HTTP 400.
+                    "response_format": {"type": "json_object"},
+                }
+                try:
+                    reply = api_response(config["url"], headers, payload)
+                except JSONModeRejected:
+                    del payload["response_format"]
+                    reply = api_response(config["url"], headers, payload)
                 content = reply["choices"][0]["message"]["content"]
             else:
                 reply = api_response(config["url"], {
@@ -174,12 +190,17 @@ def generate_scene(config, png, width, height):
             raise ProviderError("The agent returned invalid text.") from error
     if not isinstance(content, str) or len(content) > REPLY_LIMIT:
         raise ProviderError("The agent did not return a usable scene.")
-    content = content.strip()
-    if content.startswith("```") and content.endswith("```"):
-        content = content.partition("\n")[2].removesuffix("```").strip()
+    # Models often wrap the object in a code fence or a sentence of prose, and
+    # some local servers inline reasoning in <think> tags.
+    content = re.sub(r"<think>.*?</think>", "", content, flags=re.DOTALL)
+    start, end = content.find("{"), content.rfind("}")
     try:
-        scene = json.loads(content)
+        if start < 0 or end < start:
+            raise ValueError("no JSON object in reply")
+        scene = json.loads(content[start:end + 1])
     except ValueError as error:
+        print(f"VectorLab: unusable {kind} reply ({len(content)} chars): "
+              f"{content[:300]!r} ... {content[-300:]!r}", file=sys.stderr, flush=True)
         raise ProviderError("The agent did not return valid scene JSON.") from error
     if not isinstance(scene, dict) or (scene.get("width"), scene.get("height")) != (width, height):
         raise ProviderError("The agent's scene did not match the image dimensions.")
