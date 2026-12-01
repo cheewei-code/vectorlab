@@ -1,0 +1,25 @@
+{
+  "connection": "a65c007df5844ef98c00631aa7fb2e2d",
+  "model": null,
+  "trace_seconds": 0.43407349998597056,
+  "label_seconds": 10.620807541999966,
+  "total_seconds": 11.232872917025816,
+  "svg_bytes": 17132,
+  "notes": [],
+  "reference": {
+    "edges": 1.0,
+    "fine": 1.0,
+    "pixels": 0.984,
+    "shape": 0.999
+  },
+  "scores": {
+    "edges": 1,
+    "fine": 1,
+    "pixels": 0.9840915556139084,
+    "shape": 0.9994690242841424,
+    "covers": 4.909324771470932e-05,
+    "regions": []
+  },
+  "reference_source": "User screenshot, 2026-12-01 13:04:29 Asia/Singapore; Claude scores rounded to one decimal percent.",
+  "model_note": "Codex CLI default; existing CLI integration does not report the resolved model."
+}

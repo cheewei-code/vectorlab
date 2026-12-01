@@ -49,10 +49,10 @@ python3.12 -m venv .venv
 
 ## How AI generation works (keep these invariants)
 
-1. **Codex is the reference path and must not change.** It receives the plain
-   `scene_prompt(width, height)` and draws the whole scene. `outlines` is
-   rejected on Codex connections. If you touch `scene_prompt`, prove the Codex
-   prompt is byte-for-byte unchanged.
+1. **Codex and Claude share the measured-geometry generation path.** Codex
+   defaults to `outlines: true`, names regions with `label_prompt`, and uses
+   `outlines.assemble`, just like Claude. `outlines: false` retains the original
+   model-drawn scene workflow; preserve its `scene_prompt`.
 2. **Outline connections never write coordinates.** With `"outlines": true`
    (the default for `anthropic`), VectorLab traces the regions, the model
    answers the `label` task with `{"title", "parts": [{"id", "outlines"}]}`,
@@ -86,7 +86,8 @@ python3.12 -m venv .venv
   alone.
 
 Benchmark 01 reference values: Standard Trace 100 / 98.9 / 94.0 (edge / fine /
-pixel); Claude with outlines 100 / 100 / 98.4; Codex 97.5–100 / 87–90 / 94–96.
+pixel); Claude and Codex with outlines 100 / 100 / 98.4; original model-drawn Codex
+97.5–100 / 87–90 / 94–96.
 
 ## Verifying a change
 
@@ -97,8 +98,8 @@ There is no automated test suite in the repository yet. Before finishing:
 - For geometry changes, render the SVG and inspect zoomed crops of curves,
   junctions, and straight edges against the source; do not rely on scores
   alone.
-- For provider changes, check that Codex still works and that its prompt is
-  unchanged.
+- For provider changes, check Codex outline generation and the `outlines: false`
+  fallback, keeping the original scene prompt unchanged.
 - Mock providers with a `command` connection that runs a small script reading
   the JSON request on stdin, so you do not spend real model usage.
 - Say clearly which checks used mocks and which used real providers.

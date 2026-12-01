@@ -265,7 +265,7 @@ path that only partly lies inside it, so check the red highlight before
 accepting. Refinement edits one area per request, it is not a chat, and history
 resets when you generate again or change the image.
 
-### Traced outlines: Claude names, VectorLab draws
+### Traced outlines: the model names, VectorLab draws
 
 Claude reads what an illustration shows very well, but it places coordinates
 loosely when it estimates them from the picture, and it cannot fit curves
@@ -302,9 +302,28 @@ circles). Regions the model leaves out go to a part named "other" with a note,
 and a reply that names no traced region is an error.
 
 Area refinement and self-review receive the region list too; a refinement gets
-only the regions near the selected area. The Claude API connection uses
-outlines by default, a custom command or OpenAI-compatible connection opts in
-with `"outlines": true`, and Codex never uses them.
+only the regions near the selected area. Codex and the Claude API connection use outlines by default. A custom command
+or OpenAI-compatible connection opts in with `"outlines": true`. Set
+`"outlines": false` to use the original model-drawn scene workflow.
+
+Codex's measured-geometry run matched the Claude screenshot benchmark on
+2026-12-01: **100.0% edge match, 100.0% fine edges, 98.4% pixel match, and
+99.9% shape overlap**, in 11.23 seconds (one real Codex CLI call, no review).
+The Claude screenshot provides rounded scores; it does not provide a timed
+run. Codex used its CLI default model, whose resolved name is not reported.
+[SVG](benchmarks/benchmark-01-codex-outlines.svg) ·
+[Comparison](benchmarks/benchmark-01-codex-outlines-comparison.png) ·
+[Results](benchmarks/benchmark-01-codex-outlines-results.json).
+
+Reproduce the real provider run from the repository root:
+
+```sh
+.venv/bin/python scripts/benchmark_codex_outlines.py --output /tmp/vectorlab-codex
+```
+
+Open the generated `compare.html` in a browser. It renders source and SVG and
+runs the application's scoring functions verbatim. Provider latency can vary;
+these results cover Benchmark 01, not arbitrary images.
 
 Lines that touch are one region, so in line art the connected ink (window
 frame, hair, and body outline on Benchmark 01) is a single `line-art` shape,
@@ -366,7 +385,7 @@ a `label` and a `type`:
 |---|---|---|---|
 | `command` | A trusted local bridge, such as the Claude Code bridge | `command` (argument list) | `model`, `refine`, `outlines`, `review` |
 | `anthropic` | The Claude API with an API key | `url`, `model`, `key_env` | `outlines` (default on), `review` (default 2) |
-| `codex` | The signed-in Codex CLI | | `model` |
+| `codex` | The signed-in Codex CLI | | `model`, `outlines` (default on) |
 | `openai-compatible` | Ollama, LM Studio, OpenAI, and similar | `url`, `model` | `key_env`, `outlines` |
 
 Options:
@@ -376,7 +395,7 @@ Options:
 - `refine`: a command bridge reads every image in `images`, so it can refine
   selected areas and self-review. Built-in types always can.
 - `outlines`: VectorLab traces the image and fits the geometry, and the model
-  only names the parts. See [Traced outlines](#traced-outlines-claude-names-vectorlab-draws).
+  only names the parts. See [Traced outlines](#traced-outlines-the-model-names-vectorlab-draws).
   On by default for `anthropic`; never available for `codex`.
 - `review`: 0 to 2 self-review rounds after generating, for `anthropic` and
   `command` connections. A command also needs `"refine": true`.
@@ -391,8 +410,9 @@ The connections in the example:
   grants no shell access.
 - **Claude API** uses `ANTHROPIC_API_KEY` from your shell.
 - **Codex** uses a recent installed and signed-in `codex` executable,
-  non-interactively with a read-only sandbox. Codex draws the scene itself and
-  never receives traced outlines.
+  non-interactively with a read-only sandbox. By default it names traced regions
+  and VectorLab builds the geometry, using the same pipeline as Claude. Set
+  `"outlines": false` to have Codex draw the scene itself.
 - **Qwen (local)** uses Ollama with an image-capable model. The image stays on
   the machine when the endpoint and model both run locally. Add
   `"outlines": true` to try the traced-outline mode with it.

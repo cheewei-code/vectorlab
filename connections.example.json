@@ -17,7 +17,8 @@
   },
   "codex": {
     "label": "Codex",
-    "type": "codex"
+    "type": "codex",
+    "outlines": true
   },
   "qwen-local": {
     "label": "Qwen (local)",

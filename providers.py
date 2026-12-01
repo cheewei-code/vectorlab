@@ -52,8 +52,8 @@ def validate_connections(connections):
                                    or not isinstance(review, int) or not 0 <= review <= MAX_REVIEW_ROUNDS):
             raise ValueError(f"{identifier}: review must be 0 to {MAX_REVIEW_ROUNDS} rounds, "
                              "on an anthropic or command connection")
-        if "outlines" in config and (config["type"] == "codex" or not isinstance(config["outlines"], bool)):
-            raise ValueError(f"{identifier}: outlines must be true or false, on a non-Codex connection")
+        if "outlines" in config and not isinstance(config["outlines"], bool):
+            raise ValueError(f"{identifier}: outlines must be true or false")
         if config["type"] == "codex":
             if "model" in config and (not isinstance(config["model"], str) or not config["model"]):
                 raise ValueError(f"{identifier}: model must be a nonempty string")
@@ -202,10 +202,8 @@ TRACED REGIONS
 
 
 def uses_outlines(config):
-    """Send traced outlines with the image: Claude API connections by default, others opt in. Never Codex."""
-    if config["type"] == "codex":
-        return False
-    return config.get("outlines", config["type"] == "anthropic")
+    """Use measured geometry by default for Codex and Claude API; other connections opt in."""
+    return config.get("outlines", config["type"] in {"codex", "anthropic"})
 
 
 def review_rounds(config):
