@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "VectorLab scene",
-  "description": "Editable vector geometry in source-image pixels. Layers paint back to front.",
+  "description": "Editable vector geometry in source-image pixels. Layers paint back to front. Fill and stroke default to none; give every visible shape a fill or stroke, directly or through a group style.",
   "type": "object",
   "additionalProperties": false,
   "required": ["version", "width", "height", "layers"],
@@ -38,6 +38,7 @@
       "pattern": "^(none|#[0-9a-fA-F]{6})$"
     },
     "style": {
+      "description": "Paint inherited by child nodes. Fill and stroke default to none.",
       "type": "object",
       "additionalProperties": false,
       "properties": {

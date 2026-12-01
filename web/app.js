@@ -17,6 +17,18 @@ const AI = "AI reconstruction";
 const ZOOMS = [0.5, 0.75, 1, 1.5, 2, 3, 4, 6, 8];
 const MAX_HISTORY = 20;
 const MAX_SELECTION_POINTS = 2000;
+const SCORE_SIDE = 600;          // Longest side, in pixels, used to score outputs.
+const MATCH_RADIUS = 2;          // Pixels of shift, at the scoring size, that still count as a match.
+const EDGE_STEP = 48;            // Colour step between neighbouring pixels that counts as a drawn edge.
+const REVIEW_REGIONS = 3;        // Regions with the most edge differences sent to each review round.
+const REVIEW_BUDGET = 480;       // Seconds from the start of generation; no review round starts after it.
+const REVIEW_CALL_LIMIT = 180;   // The server's limit for one review call.
+const MIN_REVIEW_TIME = 60;      // A review round needs at least this many seconds of budget left.
+const MIN_GAIN = 0.001;          // A review revision is kept only if edge match rises by 0.1 points or more.
+const SCORE_HELP = "Edge match: how well the drawn edges (lines and colour boundaries) line up with the "
+  + "original, as the balance of missing and extra edges. Pixel match: of the pixels where either image has "
+  + "drawn content, the share whose colour matches the original. Shape overlap: intersection over union of "
+  + "the opaque areas. All are measured at 600 px on the longest side and allow 2 pixels of shift there.";
 const modes = new Map();
 // Two linked views of the same image. Each stage is sized to the image at the
 // shared scale; the selection overlay's viewBox is the image in source pixels.
@@ -50,6 +62,8 @@ let zoom = 1;           // Relative to the fitted size.
 let scale = 1;          // Screen pixels per source pixel.
 let view = {x: 0, y: 0}; // Source point at the centre of both previews.
 let layoutFrame = 0;
+let sourceSample;       // Source pixels at the scoring size, cached per image.
+let reviewLog = [];     // Every valid version from the latest self-reviewed generation: {round, output, kept}.
 
 function status(message, error = false) {
   const node = el("status");
@@ -89,7 +103,8 @@ function refreshOutput() {
     const size = new Blob([shown.svg]).size;
     el("filesize").textContent = size < 1000 ? `${size} B` : `${(size / 1000).toFixed(1)} KB`;
     const paths = new DOMParser().parseFromString(shown.svg, "image/svg+xml").querySelectorAll("path").length;
-    el("vector-count").textContent = `${shown.method} · ${paths} ${paths === 1 ? "path" : "paths"}`
+    el("vector-count").textContent = `${shown.method}${shown.model ? ` (${shown.model})` : ""}`
+      + ` · ${paths} ${paths === 1 ? "path" : "paths"}`
       + (reviewing ? " · accept or discard to export" : "");
   } else {
     el("filesize").textContent = "SVG";
@@ -112,8 +127,214 @@ function refreshOutput() {
     download.tabIndex = -1;
   }
   el("copy").disabled = !exportable;
+  showScore();
+  ensureScore(current);
+  ensureScore(candidate);
   layout();
   updateControls();
+}
+
+/* ---------- Fidelity score ---------- */
+
+const percent = value => `${(value * 100).toFixed(1)}%`;
+
+function sourcePixels() {
+  if (sourceSample?.token !== imageToken) {
+    const factor = Math.min(1, SCORE_SIDE / Math.max(imageSize.width, imageSize.height));
+    const width = Math.max(1, Math.round(imageSize.width * factor));
+    const height = Math.max(1, Math.round(imageSize.height * factor));
+    const canvas = document.createElement("canvas");
+    canvas.width = width;
+    canvas.height = height;
+    const context = canvas.getContext("2d", {willReadFrequently: true});
+    context.drawImage(original, 0, 0, width, height);
+    sourceSample = {token: imageToken, pixels: context.getImageData(0, 0, width, height)};
+  }
+  return sourceSample.pixels;
+}
+
+// Mark pixels where the colour steps sharply to the right or downward neighbour.
+function edgeMap(rgb, width, height) {
+  const edges = new Uint8Array(width * height);
+  const step = (i, j) => Math.max(Math.abs(rgb[i] - rgb[j]), Math.abs(rgb[i + 1] - rgb[j + 1]),
+                                  Math.abs(rgb[i + 2] - rgb[j + 2]));
+  for (let y = 0, p = 0; y < height; y += 1) {
+    for (let x = 0; x < width; x += 1, p += 1) {
+      const i = p * 3;
+      if ((x + 1 < width && step(i, i + 3) > EDGE_STEP) || (y + 1 < height && step(i, i + width * 3) > EDGE_STEP)) {
+        edges[p] = 1;
+      }
+    }
+  }
+  return edges;
+}
+
+// Grow marked pixels by `radius` in every direction (a square neighbourhood).
+function dilate(map, width, height, radius) {
+  const across = new Uint8Array(map.length);
+  const grown = new Uint8Array(map.length);
+  for (let p = 0; p < map.length; p += 1) {
+    if (!map[p]) continue;
+    const x = p % width;
+    for (let q = Math.max(0, x - radius); q <= Math.min(width - 1, x + radius); q += 1) across[p - x + q] = 1;
+  }
+  for (let p = 0; p < map.length; p += 1) {
+    if (!across[p]) continue;
+    const y = (p - p % width) / width;
+    for (let q = Math.max(0, y - radius); q <= Math.min(height - 1, y + radius); q += 1) grown[p + (q - y) * width] = 1;
+  }
+  return grown;
+}
+
+// The windows with the most edge differences, as [x0, y0, x1, y1] boxes in source pixels.
+function differenceRegions(errors, width, height) {
+  const sideX = Math.min(width, Math.max(16, Math.round(Math.max(width, height) / 4)));
+  const sideY = Math.min(height, Math.max(16, Math.round(Math.max(width, height) / 4)));
+  const stride = width + 1;
+  const sums = new Int32Array(stride * (height + 1));
+  let total = 0;
+  for (let y = 0; y < height; y += 1) {
+    let row = 0;
+    for (let x = 0; x < width; x += 1) {
+      row += errors[y * width + x];
+      sums[(y + 1) * stride + x + 1] = sums[y * stride + x + 1] + row;
+    }
+    total += row;
+  }
+  const starts = (size, limit) => {
+    const list = [];
+    for (let at = 0; at < limit - size; at += Math.max(1, Math.round(size / 2))) list.push(at);
+    list.push(limit - size);
+    return list;
+  };
+  const windows = [];
+  for (const y of starts(sideY, height)) {
+    for (const x of starts(sideX, width)) {
+      const count = sums[(y + sideY) * stride + x + sideX] - sums[y * stride + x + sideX]
+        - sums[(y + sideY) * stride + x] + sums[y * stride + x];
+      windows.push({x, y, count});
+    }
+  }
+  windows.sort((a, b) => b.count - a.count);
+  const picked = [];
+  const overlap = (a, b) => Math.max(0, Math.min(a.x, b.x) + sideX - Math.max(a.x, b.x))
+    * Math.max(0, Math.min(a.y, b.y) + sideY - Math.max(a.y, b.y));
+  for (const win of windows) {
+    if (picked.length === REVIEW_REGIONS || win.count < Math.max(10, total * 0.05)) break;
+    if (picked.every(other => overlap(win, other) <= 0.25 * sideX * sideY)) picked.push(win);
+  }
+  const factor = width / imageSize.width;
+  return picked.map(({x, y}) => [x, y, x + sideX, y + sideY].map((value, index) =>
+    Math.min(index % 2 ? imageSize.height : imageSize.width, Math.round(value / factor))));
+}
+
+// Compare an SVG with the source at the scoring size.
+async function measure(svg, radius = MATCH_RADIUS) {
+  const {width, height, data: s} = sourcePixels();
+  const r = (await rasterize(svg, width, height)).getContext("2d").getImageData(0, 0, width, height).data;
+  const pixels = s.length / 4;
+  // Both images laid over white, as RGB.
+  const flat = data => {
+    const out = new Uint8ClampedArray(pixels * 3);
+    for (let i = 0, j = 0; i < data.length; i += 4, j += 3) {
+      for (let k = 0; k < 3; k += 1) out[j + k] = 255 - (255 - data[i + k]) * data[i + 3] / 255;
+    }
+    return out;
+  };
+  const a = flat(s);
+  const b = flat(r);
+  // True when pixel `p` of `x` matches `y` at the same spot or one pixel away,
+  // so antialiasing and sub-pixel shifts are not counted as mismatches.
+  const near = (x, y, p) => {
+    const px = p % width, py = (p - px) / width;
+    for (let dy = -radius; dy <= radius; dy += 1) {
+      const qy = py + dy;
+      if (qy < 0 || qy >= height) continue;
+      for (let dx = -radius; dx <= radius; dx += 1) {
+        const qx = px + dx;
+        if (qx < 0 || qx >= width) continue;
+        const i = p * 3, j = (qy * width + qx) * 3;
+        if (Math.abs(x[i] - y[j]) <= 40 && Math.abs(x[i + 1] - y[j + 1]) <= 40 && Math.abs(x[i + 2] - y[j + 2]) <= 40) return true;
+      }
+    }
+    return false;
+  };
+  let union = 0, overlap = 0, transparent = 0, covered = 0, content = 0, matched = 0;
+  for (let p = 0; p < pixels; p += 1) {
+    const solidSource = s[p * 4 + 3] >= 128;
+    const solidRender = r[p * 4 + 3] >= 128;
+    if (solidSource || solidRender) union += 1;
+    if (solidSource && solidRender) overlap += 1;
+    if (!solidSource) {
+      transparent += 1;
+      if (solidRender) covered += 1;
+    }
+    // Compare only where either image has drawn content.
+    const i = p * 3;
+    if (Math.min(a[i], a[i + 1], a[i + 2], b[i], b[i + 1], b[i + 2]) < 231) {
+      content += 1;
+      if (near(a, b, p) && near(b, a, p)) matched += 1;
+    }
+  }
+  // Edge match: an F-score of source edges found in the render (recall) and
+  // render edges that the source supports (precision), within `radius`.
+  const sourceEdges = edgeMap(a, width, height);
+  const renderEdges = edgeMap(b, width, height);
+  const nearSource = dilate(sourceEdges, width, height, radius);
+  const nearRender = dilate(renderEdges, width, height, radius);
+  const errors = new Uint8Array(pixels);
+  let sourceCount = 0, renderCount = 0, found = 0, supported = 0;
+  for (let p = 0; p < pixels; p += 1) {
+    if (sourceEdges[p]) {
+      sourceCount += 1;
+      if (nearRender[p]) found += 1;
+      else errors[p] = 1;
+    }
+    if (renderEdges[p]) {
+      renderCount += 1;
+      if (nearSource[p]) supported += 1;
+      else errors[p] = 1;
+    }
+  }
+  const recall = sourceCount ? found / sourceCount : 1;
+  const precision = renderCount ? supported / renderCount : 1;
+  return {
+    edges: recall + precision ? 2 * recall * precision / (recall + precision) : 0,
+    pixels: content ? matched / content : 1,
+    shape: transparent >= pixels * 0.01 && union ? overlap / union : null,
+    covers: transparent ? covered / transparent : 0,
+    regions: differenceRegions(errors, width, height),
+  };
+}
+
+function ensureScore(output) {
+  if (!output || output.score || output.scoring || !imageSize) return;
+  const token = imageToken;
+  output.scoring = true;
+  measure(output.svg).then(score => {
+    if (token !== imageToken) return;
+    output.score = score;
+    showScore();
+    if (output === candidate) updateRefineUI();
+  }).catch(() => {}).finally(() => { output.scoring = false; });
+}
+
+function scoreText(score) {
+  return `Edge match ${percent(score.edges)} · Pixel match ${percent(score.pixels)}`
+    + (score.shape === null ? "" : ` · Shape overlap ${percent(score.shape)}`);
+}
+
+function showScore() {
+  const node = el("fidelity");
+  const shown = candidate && !showingPrevious ? candidate : current;
+  const score = shown?.score;
+  node.hidden = !score;
+  if (!score) return;
+  const warn = score.covers > 0.15;
+  node.textContent = scoreText(score)
+    + (warn ? ` · Covers ${percent(score.covers)} of the transparent background` : "");
+  node.title = SCORE_HELP;
+  node.toggleAttribute("data-warn", warn);
 }
 
 function setCurrent(output) {
@@ -138,7 +359,8 @@ function accept() {
   if (!candidate || busy) return;
   history.push(current);
   if (history.length > MAX_HISTORY) history.shift();
-  current = {svg: candidate.svg, scene: candidate.scene, method: candidate.method};
+  current = {svg: candidate.svg, scene: candidate.scene, method: candidate.method, model: candidate.model,
+             score: candidate.score};
   candidate = undefined;
   showingPrevious = false;
   refreshOutput();
@@ -211,9 +433,12 @@ async function generate() {
   const selected = modes.get(connection.value);
   if (!selected) return;
   const token = imageToken;
+  const started = performance.now();
   setBusy(true);
   resetOutput();
-  status(`Generating with ${selected.label}…`);
+  reviewLog = [];
+  status(selected.review ? `Generating with ${selected.label} (then reviewing up to ${selected.review}×)…`
+    : `Generating with ${selected.label}…`);
   try {
     const response = await fetch(`/api/generate?connection=${encodeURIComponent(selected.id)}`, {
       method: "POST", body: imageFile,
@@ -221,13 +446,89 @@ async function generate() {
     const result = await response.json().catch(() => ({}));
     if (!response.ok || typeof result.svg !== "string") throw new Error(result.error);
     if (token !== imageToken) return;
-    setCurrent({svg: result.svg, scene: result.scene || null, method: selected.label});
-    status("SVG ready.");
+    setCurrent({svg: result.svg, scene: result.scene || null, method: selected.label, model: result.model || null});
+    const notes = [...(result.notes || [])];
+    if (selected.review && result.scene) {
+      const reviewed = await selfReview(selected, token, started);
+      if (!reviewed) return;
+      notes.push(...reviewed);
+    }
+    status(["SVG ready.", ...notes].join(" "));
   } catch (error) {
-    status(error.message || "Generation failed. Try again.", true);
+    if (token === imageToken) status(error.message || "Generation failed. Try again.", true);
   } finally {
     setBusy(false);
   }
+}
+
+// Render an SVG at the source size as base64 PNG, for the server to crop.
+async function renderBase64(svg) {
+  const render = await rasterize(svg, imageSize.width, imageSize.height);
+  const blob = await new Promise(resolve => render.toBlob(resolve, "image/png"));
+  if (!blob) throw new Error("The current SVG could not be rendered.");
+  return blobToBase64(blob);
+}
+
+// After generation, ask the connection to correct its own scene where the
+// render differs most from the source. A revision replaces the best version
+// only when edge match improves; a failed round ends the review and keeps the
+// best version so far. Returns status notes, or null if the image changed.
+async function selfReview(mode, token, started) {
+  const rounds = mode.review;
+  let best = current;
+  best.score = await measure(best.svg);
+  if (token !== imageToken) return null;
+  reviewLog = [{round: 0, output: best, kept: true}];
+  refreshOutput();
+  const notes = [];
+  const source = await blobToBase64(imageFile);
+  for (let round = 1; round <= rounds; round += 1) {
+    const remaining = REVIEW_BUDGET - (performance.now() - started) / 1000;
+    if (remaining < MIN_REVIEW_TIME) {
+      notes.push(`Review ${round}/${rounds} skipped: the ${REVIEW_BUDGET / 60}-minute budget is used up.`);
+      break;
+    }
+    if (!best.score.regions.length) {
+      notes.push("Review found no large differences to correct.");
+      break;
+    }
+    status(`Reviewing ${round}/${rounds} with ${mode.label}…`);
+    let next;
+    try {
+      const render = await renderBase64(best.svg);
+      const response = await fetch(`/api/review?connection=${encodeURIComponent(mode.id)}`, {
+        method: "POST",
+        headers: {"Content-Type": "application/json"},
+        body: JSON.stringify({
+          source, render, scene: best.scene, regions: best.score.regions, round,
+          timeout: Math.floor(Math.min(REVIEW_CALL_LIMIT, remaining)),
+        }),
+      });
+      const result = await response.json().catch(() => ({}));
+      if (!response.ok || typeof result.svg !== "string") throw new Error(result.error || "The review failed.");
+      if (token !== imageToken) return null;
+      next = {svg: result.svg, scene: result.scene, method: mode.label, model: result.model || best.model};
+      next.score = await measure(next.svg);
+    } catch (error) {
+      if (token !== imageToken) return null;
+      notes.push(`Review ${round}/${rounds} failed (${(error.message || "unknown error").replace(/\.$/, "")}), `
+        + "so the best earlier version is kept.");
+      break;
+    }
+    if (token !== imageToken) return null;
+    const kept = next.score.edges >= best.score.edges + MIN_GAIN;
+    reviewLog.push({round, output: next, kept});
+    notes.push(`Review ${round}/${rounds} ${kept ? "kept" : "discarded"}: edge match `
+      + `${percent(best.score.edges)} → ${percent(next.score.edges)}.`);
+    if (kept) {
+      history.push(best);
+      best = next;
+      current = next;
+      refreshOutput();
+    }
+  }
+  if (history.length) notes.push("Undo restores the earlier version.");
+  return notes;
 }
 
 /* ---------- Linked navigation ---------- */
@@ -471,6 +772,10 @@ function describeReview() {
       }
     }
   }
+  if (current?.score && candidate.score) {
+    lines.push(`Edge match ${percent(current.score.edges)} → ${percent(candidate.score.edges)}, `
+      + `pixel match ${percent(current.score.pixels)} → ${percent(candidate.score.pixels)}.`);
+  }
   el("review-changes").textContent = lines.join(" ");
   el("review-changes").toggleAttribute("data-warn", warn);
 }
@@ -602,10 +907,7 @@ async function refineSelection() {
   setBusy(true);
   status(`Refining with ${mode.label}…`);
   try {
-    const render = await rasterize(base.svg, imageSize.width, imageSize.height);
-    const renderBlob = await new Promise(resolve => render.toBlob(resolve, "image/png"));
-    if (!renderBlob) throw new Error("The current SVG could not be rendered.");
-    const [source, renderData] = await Promise.all([blobToBase64(imageFile), blobToBase64(renderBlob)]);
+    const [source, renderData] = await Promise.all([blobToBase64(imageFile), renderBase64(base.svg)]);
     refineProgress = `Sending the selected area to ${mode.label}. This can take a few minutes…`;
     updateRefineUI();
     const response = await fetch(`/api/refine?connection=${encodeURIComponent(mode.id)}`, {
@@ -621,11 +923,13 @@ async function refineSelection() {
     if (token !== imageToken || current !== base) return;
     refineProgress = "Comparing the candidate with the current version…";
     updateRefineUI();
-    const next = {svg: result.svg, scene: result.scene, method: `${mode.label} refinement`, changes: result.changes};
+    const next = {svg: result.svg, scene: result.scene, method: `${mode.label} refinement`, model: result.model || null,
+                  changes: result.changes};
     next.diff = await compareOutputs(base.svg, next.svg, area);
     candidate = next;
     showingPrevious = false;
-    status("Candidate ready. Compare it with the previous version, then accept or discard it.");
+    status(["Candidate ready. Compare it with the previous version, then accept or discard it.",
+            ...(result.notes || [])].join(" "));
   } catch (error) {
     if (token === imageToken) {
       refineProblem = `${error.message || "Refinement failed."} Your current result is unchanged.`;

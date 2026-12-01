@@ -22,9 +22,60 @@ def geometry(parent, shape, attributes):
     })
 
 
+def remove_backgrounds(scene, coverage=0.95):
+    """Remove opaque rectangles that cover the canvas, for sources with a transparent background.
+
+    Models sometimes add a background despite the prompt. Only unrotated rects
+    covering at least `coverage` of the canvas, with an opaque inherited fill,
+    are removed. Groups left empty are removed too. Returns the number removed;
+    the scene is unchanged when removal would leave nothing to draw.
+    """
+    width, height = scene["width"], scene["height"]
+
+    def is_background(node, fill, opacity):
+        shape = node.get("geometry")
+        if not shape or shape["type"] != "rect" or "rotate" in node or "clip" in node:
+            return False
+        if fill in (None, "none") or opacity < 0.5:
+            return False
+        left, top = max(0, shape["x"]), max(0, shape["y"])
+        right = min(width, shape["x"] + shape["width"])
+        bottom = min(height, shape["y"] + shape["height"])
+        return max(0, right - left) * max(0, bottom - top) >= coverage * width * height
+
+    removed = 0
+
+    def prune(nodes, fill, opacity):
+        nonlocal removed
+        kept = []
+        for node in nodes:
+            style = node.get("style", {})
+            own_fill = style.get("fill", fill)
+            own_opacity = opacity * style.get("opacity", 1)
+            if is_background(node, own_fill, own_opacity):
+                removed += 1
+                continue
+            if "children" in node:
+                children = prune(node["children"], own_fill, own_opacity)
+                if not children:
+                    continue
+                node = {**node, "children": children}
+            kept.append(node)
+        return kept
+
+    layers = prune(scene["layers"], None, 1)
+    if removed and layers:
+        scene["layers"] = layers
+        return removed
+    return 0
+
+
 def render_scene(scene):
     Draft202012Validator(json.loads(SCHEMA.read_text(encoding="utf-8"))).validate(scene)
-    root = ET.Element(f"{{{SVG}}}svg", viewBox=f"0 0 {scene['width']} {scene['height']}")
+    # SVG fills unpainted shapes black. A forgotten fill should vanish rather
+    # than paint the canvas, so the scene default is no fill and no stroke.
+    root = ET.Element(f"{{{SVG}}}svg", viewBox=f"0 0 {scene['width']} {scene['height']}",
+                      fill="none", stroke="none")
     definitions = scene.get("definitions", {})
     clips = scene.get("clips", {})
     identifiers = set()

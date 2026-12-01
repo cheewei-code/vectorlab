@@ -6,6 +6,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from io import BytesIO
 import json
 from pathlib import Path
+import sys
 from tempfile import NamedTemporaryFile
 from threading import BoundedSemaphore, Lock
 from urllib.parse import parse_qs, urlsplit
@@ -15,10 +16,12 @@ import xml.etree.ElementTree as ET
 from jsonschema import ValidationError
 from PIL import Image, ImageOps, UnidentifiedImageError
 
-from providers import (ProviderError, generate_scene, load_connections, refine_prompt, refine_scene,
-                       supports_refine, validate_connections)
+from providers import (REVIEW_TIMEOUT, ProviderError, generate_scene, load_connections, refine_prompt,
+                       refine_scene, review_prompt, review_rounds, review_scene, supports_refine,
+                       uses_outlines, validate_connections)
+import outlines
 import refine
-from scene import render_scene
+from scene import remove_backgrounds, render_scene
 from vectorlab import smart, trace
 
 ROOT = Path(__file__).resolve().parent
@@ -70,10 +73,11 @@ class Handler(BaseHTTPRequestHandler):
         path = urlsplit(self.path).path
         if path == "/api/connections":
             self.send_json(200, [
-                {"id": "trace", "label": "Standard Trace", "detail": "Local tracing", "refine": False},
-                {"id": "smart", "label": "Smart Geometry", "detail": "Local geometry fitting", "refine": False},
+                {"id": "trace", "label": "Standard Trace", "detail": "Local tracing", "refine": False, "review": 0},
+                {"id": "smart", "label": "Smart Geometry", "detail": "Local geometry fitting", "refine": False,
+                 "review": 0},
                 *({"id": identifier, "label": config["label"], "detail": "AI reconstruction",
-                   "refine": supports_refine(config)}
+                   "refine": supports_refine(config), "review": review_rounds(config)}
                   for identifier, config in self.server.connections.items()),
             ])
         elif path == "/api/settings":
@@ -91,8 +95,8 @@ class Handler(BaseHTTPRequestHandler):
         if target.path == "/api/settings":
             self.update_settings()
             return
-        if target.path == "/api/refine":
-            self.refine(parse_qs(target.query).get("connection", [""])[0])
+        if target.path in {"/api/refine", "/api/review"}:
+            self.refine(parse_qs(target.query).get("connection", [""])[0], target.path == "/api/review")
             return
         if target.path != "/api/generate":
             self.send_json(404, {"error": "Page not found."})
@@ -177,6 +181,8 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         scene = None
+        model = None
+        notes = []
         try:
             if connection in {"trace", "smart"}:
                 root = trace(image) if connection == "trace" else smart(image, 4, 1.0)
@@ -184,18 +190,24 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 normalized = BytesIO()
                 image.save(normalized, "PNG")
-                scene = generate_scene(config, normalized.getvalue(), *image.size)
+                measured = outlines.describe(outlines.measure(image)) if uses_outlines(config) else None
+                scene, model = generate_scene(config, normalized.getvalue(), *image.size, measured)
                 svg = render_scene(scene)
+                notes = clean_background(scene, image)
+                if notes:
+                    svg = render_scene(scene)
         except ProviderError as error:
             self.send_json(502, {"error": str(error)})
             return
-        except (ValidationError, ValueError, RecursionError):
+        except (ValidationError, ValueError, RecursionError) as error:
+            log_invalid_scene(error)
             self.send_json(502, {"error": "The generated drawing could not be rendered as a valid VectorLab scene."})
             return
         # The scene is returned so the browser can send it back for refinement.
-        self.send_json(200, {"svg": svg, "scene": scene})
+        self.send_json(200, {"svg": svg, "scene": scene, "notes": notes, "model": model})
 
-    def refine(self, connection):
+    def refine(self, connection, review=False):
+        """Refine a selected area, or with `review`, run one self-review round after generation."""
         try:
             length = int(self.headers.get("Content-Length", "0"))
         except ValueError:
@@ -214,6 +226,9 @@ class Handler(BaseHTTPRequestHandler):
         if not supports_refine(config):
             self.send_json(400, {"error": f"{config['label']} cannot refine selected areas."})
             return
+        if review and not review_rounds(config):
+            self.send_json(400, {"error": f"{config['label']} is not set up to review its own output."})
+            return
         if self.headers.get_content_type() != "application/json":
             self.send_json(400, {"error": "Invalid refinement request."})
             return
@@ -221,11 +236,11 @@ class Handler(BaseHTTPRequestHandler):
             self.send_json(429, {"error": "VectorLab is busy. Try again shortly."})
             return
         try:
-            self.run_refinement(config, body)
+            self.run_refinement(config, body, review)
         finally:
             self.server.slots.release()
 
-    def run_refinement(self, config, body):
+    def run_refinement(self, config, body, review):
         try:
             data = json.loads(body)
             if not isinstance(data, dict):
@@ -241,8 +256,19 @@ class Handler(BaseHTTPRequestHandler):
                 render_scene(scene)
             except (ValidationError, ValueError, RecursionError) as error:
                 raise ValueError("The current scene is not a valid VectorLab scene.") from error
-            selection = refine.clean_selection(data.get("selection"), *source.size)
-            instruction = refine.clean_instruction(data.get("instruction"))
+            if review:
+                regions = refine.clean_regions(data.get("regions"), *source.size)
+                rounds = review_rounds(config)
+                round_number = data.get("round")
+                if not isinstance(round_number, int) or not 1 <= round_number <= rounds:
+                    raise ValueError(f"The review round must be 1 to {rounds}.")
+                timeout = data.get("timeout", REVIEW_TIMEOUT)
+                if isinstance(timeout, bool) or not isinstance(timeout, (int, float)):
+                    raise ValueError("The review timeout must be a number of seconds.")
+                timeout = min(max(timeout, 30), REVIEW_TIMEOUT)
+            else:
+                selection = refine.clean_selection(data.get("selection"), *source.size)
+                instruction = refine.clean_instruction(data.get("instruction"))
         except ImageTooLarge as error:
             self.send_json(413, {"error": str(error)})
             return
@@ -250,19 +276,53 @@ class Handler(BaseHTTPRequestHandler):
             self.send_json(400, {"error": str(error) or "Invalid refinement request."})
             return
 
-        images, layout = refine.prepare(source, render, selection)
-        prompt = refine_prompt(*source.size, scene, refine.prompt_points(selection),
-                               refine.bounds(selection), instruction, layout)
+        measured = outlines.measure(source) if uses_outlines(config) else None
         try:
-            revised = refine_scene(config, prompt, images, *source.size)
+            if review:
+                images, layout = refine.prepare_review(source, render, regions)
+                prompt = review_prompt(*source.size, scene, layout, round_number, rounds,
+                                       measured and outlines.describe(measured))
+                revised, model = review_scene(config, prompt, images, *source.size, timeout)
+            else:
+                images, layout = refine.prepare(source, render, selection)
+                prompt = refine_prompt(*source.size, scene, refine.prompt_points(selection),
+                                       refine.bounds(selection), instruction, layout,
+                                       measured and outlines.describe(measured, layout["crop"]))
+                revised, model = refine_scene(config, prompt, images, *source.size)
             svg = render_scene(revised)
+            notes = clean_background(revised, source)
+            if notes:
+                svg = render_scene(revised)
         except ProviderError as error:
             self.send_json(502, {"error": str(error)})
             return
-        except (ValidationError, ValueError, RecursionError):
+        except (ValidationError, ValueError, RecursionError) as error:
+            log_invalid_scene(error)
             self.send_json(502, {"error": "The revised drawing could not be rendered as a valid VectorLab scene."})
             return
-        self.send_json(200, {"svg": svg, "scene": revised, "changes": refine.scene_changes(scene, revised)})
+        self.send_json(200, {"svg": svg, "scene": revised, "changes": refine.scene_changes(scene, revised),
+                             "notes": notes, "model": model})
+
+
+def clean_background(scene, image):
+    """Drop a canvas-filling background a model added over a transparent source."""
+    alpha = image.getchannel("A").histogram()
+    if sum(alpha[:128]) < 0.1 * image.width * image.height:
+        return []
+    removed = remove_backgrounds(scene)
+    if not removed:
+        return []
+    return ["Removed a canvas-sized background the model added, because the original is transparent."]
+
+
+def log_invalid_scene(error):
+    """Print why a provider's scene was rejected, for the terminal running the app."""
+    if isinstance(error, ValidationError):
+        where = "/".join(map(str, error.absolute_path)) or "scene"
+        detail = f"{where}: {error.message[:300]}"
+    else:
+        detail = str(error)[:300]
+    print(f"VectorLab: invalid scene: {detail}", file=sys.stderr, flush=True)
 
 
 class ImageTooLarge(ValueError):

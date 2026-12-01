@@ -5,16 +5,19 @@ so no ANTHROPIC_API_KEY is needed. VectorLab sends {task, image, images, width,
 height, prompt} on stdin; this prints one scene JSON document on stdout.
 
 It reads every entry in `images`, so it supports refinement: set "refine": true
-on its connection.
+on its connection, and "review": 2 for two self-review rounds after generation.
 
-Extra arguments are passed to `claude`, e.g. `--model opus`.
+Set "model" on the connection (for example "claude-opus-5-5") to choose the
+Claude model; without it Claude Code uses its own default. The reply is
+{"model": <model Claude Code reports using>, "scene": <scene>}. Extra
+arguments are passed to `claude`.
 """
 import json
 from pathlib import Path
 import subprocess
 import sys
 
-TIMEOUT = 230  # VectorLab stops the bridge at 240 seconds.
+MARGIN = 10  # Seconds left for this bridge to report a timeout before VectorLab stops it.
 
 
 def main():
@@ -29,6 +32,8 @@ def main():
         f"{request['prompt']}\n\n"
         "Reply with the scene JSON object only: no prose and no code fence."
     )
+    timeout = max(20, float(request.get("timeout", 240)) - MARGIN)
+    model = request.get("model")
     argv = [
         "claude", "-p",
         "--output-format", "json",
@@ -38,11 +43,12 @@ def main():
         "--no-session-persistence",
         "--strict-mcp-config",
         "--setting-sources", "user",
+        *(["--model", model] if isinstance(model, str) and model else []),
         *sys.argv[1:],
     ]
     try:
         result = subprocess.run(argv, input=prompt, capture_output=True, text=True,
-                                cwd=image.parent, timeout=TIMEOUT)
+                                cwd=image.parent, timeout=timeout)
     except subprocess.TimeoutExpired:
         sys.exit("claude-code bridge: Claude Code timed out")
     if result.returncode != 0:
@@ -58,7 +64,14 @@ def main():
     start, end = text.find("{"), text.rfind("}")
     if start < 0 or end < start:
         sys.exit("claude-code bridge: Claude did not return a JSON object")
-    sys.stdout.write(text[start:end + 1])
+    try:
+        scene = json.loads(text[start:end + 1])
+    except ValueError:
+        sys.exit("claude-code bridge: Claude did not return valid JSON")
+    # Claude Code may also call a small helper model; report the one that wrote the reply.
+    usage = reply.get("modelUsage") or {}
+    used = max(usage, key=lambda name: (usage[name] or {}).get("outputTokens", 0), default=model)
+    json.dump({"model": used, "scene": scene}, sys.stdout)
 
 
 if __name__ == "__main__":
