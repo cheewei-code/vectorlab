@@ -280,8 +280,12 @@ A connection with `"outlines": true` therefore splits the work:
    into the colour they belong to, and traces every colour region at up to 4x
    resolution, so antialiased edges land to a fraction of a pixel.
 2. It fits each region: a circle, ellipse, or rounded rectangle when one fits
-   within 0.75 pixels, otherwise smooth cubic Bezier curves within half a pixel,
-   keeping sharp corners sharp and writing straight runs as lines.
+   within 0.75 pixels, otherwise smooth cubic Bezier curves within half a pixel.
+   Corners where lines meet stay sharp: a corner turns by the same angle
+   measured 4 or 8 pixels either side, while a tight curve such as a fingertip
+   keeps turning. Stretches at least 10 pixels long that stay within 0.6 pixels
+   of a line and change direction by at most 3 degrees are written as exact
+   straight lines, and curves leave them tangentially.
 3. The model receives the image and a list of the regions (id, colour,
    bounding box, coarse polygon) and replies only with named parts, such as
    `{"id": "left-hand", "outlines": ["o12"]}`.

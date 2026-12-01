@@ -26,6 +26,10 @@ SPACING = 0.5           # Source pixels between resampled contour points.
 FIT_ERROR = 0.5         # Largest distance, in source pixels, between a fitted curve and the edge.
 PRIMITIVE_TOLERANCE = 0.75
 SMOOTHING = 1.0         # Gaussian sigma, in source pixels, that removes pixel stair-steps.
+CORNER_ANGLE = 50       # Degrees of turning, within 4 pixels, that make a corner.
+MIN_LINE = 10           # Shortest straight stretch, in source pixels, written as a line.
+LINE_TOLERANCE = 0.6    # Largest distance, in source pixels, from a straight stretch to its line.
+LINE_BEND = 3           # Largest change of direction, in degrees, along a straight stretch.
 
 
 def hex_color(rgb):
@@ -131,21 +135,77 @@ def turning(points, step):
 
 
 def corners(points):
-    """Indices of sharp corners: the direction changes within a very short distance.
+    """Indices of sharp corners, including slightly antialiased ones.
 
-    A tight curve turns gradually (its turning grows with the chord length);
-    a corner turns all at once, so the short-chord and long-chord angles agree.
+    A corner turns by the same angle whether measured over 4 or 8 pixels
+    either side, because the edges beyond it are straight. A tight curve such
+    as a fingertip keeps turning, so its 8-pixel angle is much larger.
     """
-    wide, narrow = max(2, int(4 / SPACING)), max(1, int(1.5 / SPACING))
-    angle_wide, angle_narrow = turning(points, wide), turning(points, narrow)
-    candidate = (angle_wide > math.radians(40)) & (angle_narrow > 0.6 * angle_wide)
+    near, far = max(2, int(4 / SPACING)), max(3, int(8 / SPACING))
+    if len(points) < 2 * far + 2:
+        return []
+    angle_near, angle_far = turning(points, near), turning(points, far)
+    candidate = (angle_near > math.radians(CORNER_ANGLE)) & (angle_far < 1.35 * angle_near)
     found = []
     for index in np.flatnonzero(candidate):
-        window = np.arange(index - wide, index + wide + 1) % len(points)
-        if angle_wide[index] >= angle_wide[window].max() and all(
-                min(abs(index - other), len(points) - abs(index - other)) > wide for other in found):
+        window = np.arange(index - near, index + near + 1) % len(points)
+        if angle_near[index] >= angle_near[window].max() and all(
+                min(abs(index - other), len(points) - abs(index - other)) > near for other in found):
             found.append(int(index))
     return sorted(found)
+
+
+def straight_spans(run):
+    """(start, end) index pairs of straight stretches in an open run of points.
+
+    Flat stretches at least MIN_LINE pixels long are checked against their
+    chord and split where they bend, so they can be written as exact lines.
+    """
+    step = max(2, int(3 / SPACING))
+    count = len(run)
+    if count < 2 * step + 2:
+        return []
+    before = run[np.clip(np.arange(count) - step, 0, count - 1)]
+    after = run[np.clip(np.arange(count) + step, 0, count - 1)]
+    incoming, outgoing = run - before, after - run
+    cross = incoming[:, 0] * outgoing[:, 1] - incoming[:, 1] * outgoing[:, 0]
+    dot = (incoming * outgoing).sum(axis=1)
+    flat = np.abs(np.arctan2(cross, dot)) < math.radians(LINE_BEND)
+    flat[0] = flat[-1] = True  # Run ends are corners; the angle there is one-sided.
+    minimum = int(MIN_LINE / SPACING)
+    spans = []
+
+    def check(begin, finish):
+        if finish - begin < minimum:
+            return
+        chord = run[finish] - run[begin]
+        length = np.linalg.norm(chord)
+        normal = np.array([-chord[1], chord[0]]) / max(length, 1e-9)
+        with np.errstate(all="ignore"):  # NumPy on macOS can warn spuriously inside matmul.
+            deviation = np.abs((run[begin:finish + 1] - run[begin]) @ normal)
+        # A gentle arc stays close to its chord, but its direction keeps
+        # changing; a line's first and last thirds point the same way.
+        third = max(1, (finish - begin) // 3)
+        head, tail = run[begin + third] - run[begin], run[finish] - run[finish - third]
+        bend = abs(math.atan2(head[0] * tail[1] - head[1] * tail[0], head @ tail))
+        if deviation.max() <= LINE_TOLERANCE and bend <= math.radians(LINE_BEND):
+            spans.append((begin, finish))
+            return
+        split = begin + int(np.argmax(deviation))
+        check(begin, split)
+        check(split, finish)
+
+    index = 0
+    while index < count:
+        if not flat[index]:
+            index += 1
+            continue
+        stop = index
+        while stop + 1 < count and flat[stop + 1]:
+            stop += 1
+        check(index, stop)
+        index = stop + 1
+    return sorted(spans)
 
 
 def bezier(control, t):
@@ -213,7 +273,11 @@ def fit_run(points, start, end, depth=0):
 
 
 def fit_closed(points):
-    """Smooth closed path data through a traced contour, keeping its sharp corners."""
+    """Smooth closed path data through a traced contour.
+
+    Sharp corners stay sharp, straight stretches become exact lines, and the
+    curves between them are cubic Beziers that leave the lines tangentially.
+    """
     points = resample(points, SPACING)
     found = corners(smooth(points, 0.5 / SPACING, True))
     smoothed = smooth(points, SMOOTHING / SPACING, True)
@@ -223,7 +287,7 @@ def fit_closed(points):
         breaks, sharp = [0, len(points) // 2], False
     else:
         breaks, sharp = found, True
-    segments = []
+    pieces = []  # ("L", end point) or ("C", control points)
     for number, begin in enumerate(breaks):
         finish = breaks[(number + 1) % len(breaks)]
         indices = np.arange(begin, finish + (len(points) if finish <= begin else 0) + 1) % len(points)
@@ -234,16 +298,34 @@ def fit_closed(points):
         else:
             start = unit(smoothed[(begin + tangent_step) % len(points)] - smoothed[begin - tangent_step])
             end = -unit(smoothed[(finish + tangent_step) % len(points)] - smoothed[finish - tangent_step])
-        segments.extend(fit_run(run, start, end))
-    commands = [f"M{fmt(segments[0][0][0])} {fmt(segments[0][0][1])}"]
-    for control in segments:
-        chord = control[3] - control[0]
+        cursor, tangent = 0, start
+        for line_start, line_end in straight_spans(run):
+            direction = unit(run[line_end] - run[line_start])
+            if line_start > cursor:
+                if line_start - cursor < 3:
+                    pieces.append(("L", run[line_start]))
+                else:
+                    pieces.extend(("C", control) for control in fit_run(run[cursor:line_start + 1], tangent, -direction))
+            pieces.append(("L", run[line_end]))
+            cursor, tangent = line_end, direction
+        if cursor < len(run) - 1:
+            if len(run) - 1 - cursor < 3:
+                pieces.append(("L", run[-1]))
+            else:
+                pieces.extend(("C", control) for control in fit_run(run[cursor:], tangent, end))
+    first = smoothed[breaks[0]] if not sharp else smooth(points[[breaks[0]]], 1, False)[0]
+    commands = [f"M{fmt(first[0])} {fmt(first[1])}"]
+    for kind, value in pieces:
+        if kind == "L":
+            commands.append(f"L{fmt(value[0])} {fmt(value[1])}")
+            continue
+        chord = value[3] - value[0]
         length = np.linalg.norm(chord)
         normal = np.array([-chord[1], chord[0]]) / max(length, 1e-9)
-        if length > 0 and max(abs((control[1] - control[0]) @ normal), abs((control[2] - control[0]) @ normal)) < 0.25:
-            commands.append(f"L{fmt(control[3][0])} {fmt(control[3][1])}")
+        if length > 0 and max(abs((value[1] - value[0]) @ normal), abs((value[2] - value[0]) @ normal)) < 0.25:
+            commands.append(f"L{fmt(value[3][0])} {fmt(value[3][1])}")
         else:
-            commands.append("C" + " ".join(f"{fmt(x)} {fmt(y)}" for x, y in control[1:]))
+            commands.append("C" + " ".join(f"{fmt(x)} {fmt(y)}" for x, y in value[1:]))
     return " ".join(commands) + "Z"
 
 
