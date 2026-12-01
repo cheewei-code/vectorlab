@@ -50,6 +50,9 @@ SOLID_SHARE = 0.5       # Below this share of solid opaque pixels the image is n
 MIN_SOLID = 100         # Fewest solid source pixels that make a colour.
 MIN_SOLID_SHARE = 0.00002  # ...or this share of the opaque area, whichever is larger.
 MAX_SOLID_COLORS = 32
+MAX_BAR = 6.0           # Thickest region, in source pixels, drawn as a stroked line.
+BAR_RATIO = 4           # A bar is at least this many times longer than thick.
+BAR_TAPER = 0.5         # Most a bar's sides may converge over its length, in source pixels.
 UNDERLAP = 1.5          # Source pixels each region extends under the regions painted after it.
 
 # Tidy lines (geometry 2 with tidy on): near-straight edges become exact lines.
@@ -62,6 +65,11 @@ TIDY_PARALLEL = 1.5     # Lines of one region within this many degrees are made 
 TIDY_AXIS = 1.0         # Directions within this many degrees of horizontal or vertical are snapped.
 TIDY_SNAP_DEVIATION = 1.25  # A snapped line must stay this close to its traced points.
 TIDY_JOIN = 3.0         # Lines whose ends are this close meet at their exact intersection.
+HIDDEN_MIN_POINTS = 40  # Fewest visible outline points that can show a partly covered shape.
+HIDDEN_MIN_VISIBLE = 0.25  # Least share of a partly covered outline that must be visible.
+HIDDEN_SLACK = 4        # Source pixels a whole shape may miss, or add where nothing hides it.
+HIDDEN_TOLERANCE = 2.0  # Fit tolerance for a region covered nearly all round, such as a fill under its outline.
+HIDDEN_SIZE = 1.5       # Largest whole shape, as a multiple of its region's longest side.
 
 
 def hex_color(rgb):
@@ -950,14 +958,16 @@ def shape_of(contour):
 
 # ---------- Measurement ----------
 
-def measure(image, geometry=1, tidy=False):
+def measure(image, geometry=1, tidy=False, strokes=False):
     """Trace the colour regions of an RGBA image.
 
     `geometry` 2 uses the solid-colour palette and makes `assemble` extend
     each region under the regions painted after it, so neighbours never leave
     a seam. Geometry 1 is the original engine, kept for other connections.
     `tidy` (geometry 2 only) makes `assemble` write near-straight edges as
-    exact lines (fit_closed_tidy).
+    exact lines (fit_closed_tidy) and partly covered regions as whole shapes
+    (hidden_shape); `strokes` (geometry 2 only) draws thin bars as stroked
+    lines (bar_line).
 
     Returns {"colors", "outlines", "transparent", "tolerance", "size",
     "residual", "flat", "alpha"}; "flat" is False for shading, gradients, and
@@ -970,7 +980,8 @@ def measure(image, geometry=1, tidy=False):
     opaque = rgba[:, :, 3] >= 128
     count = int(opaque.sum())
     result = {"colors": [], "outlines": [], "transparent": True, "tolerance": TOLERANCES[0],
-              "size": (width, height), "residual": 0.0, "flat": True, "geometry": geometry, "tidy": tidy}
+              "size": (width, height), "residual": 0.0, "flat": True, "geometry": geometry, "tidy": tidy,
+              "strokes": strokes}
     if not count:
         return result
     pixels = rgba[:, :, :3][opaque].astype(np.float32)
@@ -1244,7 +1255,7 @@ def transparent_inside(contour, alpha):
     return int(((alpha < 128) & (mask > 0)).sum()) >= MIN_AREA
 
 
-SHAPE_NAMES = {"circle": "circle", "ellipse": "ellipse", "rect": "rect", "path": "shape"}
+SHAPE_NAMES = {"circle": "circle", "ellipse": "ellipse", "rect": "rect", "line": "line", "path": "shape"}
 
 
 def automatic_plan(measured):
@@ -1363,9 +1374,26 @@ def assemble(measured, plan, title=None, automatic=False):
 
     if measured.get("geometry", 1) >= 2:
         order = [key for _, members in sequence for key in members]
-        for key, contour in underlaps(measured, order, outlines, transparent_holes).items():
-            data = " ".join([fit(contour), *(fit(hole["contour"]) for hole in transparent_holes[key])])
+        changed = underlaps(measured, order, outlines, transparent_holes)
+        if measured.get("strokes"):
+            for key in order:
+                contour = changed.get(key, outlines[key]["contour"])
+                if isinstance(contour, tuple) or transparent_holes[key]:
+                    continue
+                bar = bar_line(contour, measured["size"])
+                if bar:
+                    geometry, thickness = bar
+                    changed.pop(key, None)
+                    nodes[key] = {"style": {"stroke": nodes[key]["style"]["fill"], "stroke-width": thickness},
+                                  "geometry": geometry}
+        for key, contour in changed.items():
             style = dict(nodes[key]["style"])
+            if isinstance(contour, tuple):
+                # A whole shape, partly covered by later regions.
+                geometry, rotate = shape_geometry(contour)
+                nodes[key] = {"style": style, "geometry": geometry, **({"rotate": rotate} if rotate else {})}
+                continue
+            data = " ".join([fit(contour), *(fit(hole["contour"]) for hole in transparent_holes[key])])
             if transparent_holes[key]:
                 style["fill-rule"] = "evenodd"
             nodes[key] = {"style": style, "geometry": {"type": "path", "d": data}}
@@ -1395,6 +1423,273 @@ def assemble(measured, plan, title=None, automatic=False):
     return scene, notes
 
 
+def circle_fit(points):
+    """Least-squares circle (Kasa) through points: (cx, cy, r) or None."""
+    x, y = points[:, 0], points[:, 1]
+    matrix = np.column_stack([x, y, np.ones_like(x)])
+    try:
+        (d, e, f), *_ = np.linalg.lstsq(matrix, -(x * x + y * y), rcond=None)
+    except np.linalg.LinAlgError:
+        return None
+    cx, cy = -d / 2, -e / 2
+    radius_squared = cx * cx + cy * cy - f
+    return (cx, cy, math.sqrt(radius_squared)) if radius_squared > 0 else None
+
+
+def shape_distance(shape, points):
+    """Signed distance from points to a shape's outline (positive outside)."""
+    kind, cx, cy, a, b, angle, radius = shape
+    theta = math.radians(angle)
+    rotation = np.array([[math.cos(theta), -math.sin(theta)], [math.sin(theta), math.cos(theta)]])
+    local = (points - (cx, cy)) @ rotation
+    if kind == "circle":
+        return np.linalg.norm(local, axis=1) - a
+    if kind == "ellipse":
+        u, v = local[:, 0], local[:, 1]
+        implicit = (u / a) ** 2 + (v / b) ** 2 - 1
+        return implicit / np.maximum(2 * np.hypot(u / a ** 2, v / b ** 2), 1e-6)
+    q = np.abs(local) - np.array([a, b]) + radius
+    return np.linalg.norm(np.maximum(q, 0), axis=1) + np.minimum(q.max(axis=1), 0) - radius
+
+
+def shape_polygon(shape):
+    """Points around a shape's outline, a quarter pixel apart, for rasterising."""
+    kind, cx, cy, a, b, angle, radius = shape
+    if kind in ("circle", "ellipse"):
+        t = np.linspace(0, 2 * math.pi, max(16, int(4 * math.pi * max(a, b))), endpoint=False)
+        local = np.column_stack([a * np.cos(t), (a if kind == "circle" else b) * np.sin(t)])
+    else:
+        corners_ = [(a - radius, b - radius, 0), (-(a - radius), b - radius, 90),
+                    (-(a - radius), -(b - radius), 180), (a - radius, -(b - radius), 270)]
+        steps = max(2, int(2 * math.pi * radius))
+        local = np.vstack([np.column_stack([x + radius * np.cos(np.radians(start + np.linspace(0, 90, steps))),
+                                            y + radius * np.sin(np.radians(start + np.linspace(0, 90, steps)))])
+                           for x, y, start in corners_])
+    theta = math.radians(angle)
+    rotation = np.array([[math.cos(theta), math.sin(theta)], [-math.sin(theta), math.cos(theta)]])
+    return local @ rotation + (cx, cy)
+
+
+def enclosing_shapes(points):
+    """The smallest circle, ellipse, and rounded rectangles (several corner radii) around a contour."""
+    found = []
+    (cx, cy), radius = cv2.minEnclosingCircle(points.astype(np.float32))
+    found.append(("circle", cx, cy, radius, radius, 0.0, 0.0))
+    hull = cv2.convexHull(points.astype(np.float32))
+    if len(hull) >= 5:
+        (cx, cy), (width, height), angle = cv2.fitEllipse(hull)
+        if min(width, height) >= 6:
+            found.append(("ellipse", cx, cy, width / 2, height / 2, angle, 0.0))
+    (cx, cy), (width, height), angle = cv2.minAreaRect(points.astype(np.float32))
+    if min(width, height) >= 6:
+        # Corner radii from sharp to round; the coverage test picks the one that fits.
+        for radius in [0.0, *np.geomspace(1, min(width, height) / 2 * 0.95, 16)]:
+            found.append(("rect", cx, cy, width / 2, height / 2, angle, float(radius)))
+    return found
+
+
+def shape_candidates(points, visible, tolerance=PRIMITIVE_TOLERANCE):
+    """Circles, ellipses, and rounded rectangles that fit the visible points within `tolerance`.
+
+    Only the visible part of the outline is evidence; the rest lies under
+    regions painted later, so any shape is free there.
+    """
+    seen = points[visible]
+
+    def fits_outline(distance):
+        distance = np.abs(distance)
+        return np.quantile(distance, 0.95) <= tolerance and distance.max() <= 2 * tolerance
+
+    found = []
+    circle = circle_fit(seen)
+    if circle and circle[2] >= 3:
+        found.append(("circle", circle[0], circle[1], circle[2], circle[2], 0.0, 0.0))
+    if len(seen) >= 5:
+        (cx, cy), (width, height), angle = cv2.fitEllipse(seen.astype(np.float32))
+        if min(width, height) >= 6 and np.isfinite([cx, cy, width, height]).all():
+            found.append(("ellipse", cx, cy, width / 2, height / 2, angle, 0.0))
+    # Rectangle directions: the commonest edge direction of the visible outline, and upright.
+    tangent = np.roll(points, -2, axis=0) - np.roll(points, 2, axis=0)
+    angles = np.degrees(np.arctan2(tangent[:, 1], tangent[:, 0]))[visible] % 90
+    histogram = np.bincount(np.round(angles * 2).astype(int) % 180, minlength=180)
+    histogram = histogram + np.roll(histogram, 1) + np.roll(histogram, -1)
+    for angle in {round(float(np.argmax(histogram)) / 2, 2), 0.0}:
+        theta = math.radians(angle)
+        rotation = np.array([[math.cos(theta), -math.sin(theta)], [math.sin(theta), math.cos(theta)]])
+        local = points @ rotation
+        low, high = local.min(0), local.max(0)
+        half = (high - low) / 2
+        if half.min() < 3:
+            continue
+        centre = ((low + high) / 2) @ rotation.T
+        best = None
+        for radius in np.linspace(0, half.min() * 0.95, 40):
+            shape = ("rect", centre[0], centre[1], half[0], half[1], angle, radius)
+            distance = shape_distance(shape, seen)
+            if fits_outline(distance):
+                score = float(np.mean(distance ** 2))
+                if best is None or score < best[0]:
+                    best = score, shape
+        if best:
+            found.append(best[1])
+    return [shape for shape in found if fits_outline(shape_distance(shape, seen))]
+
+
+def enclosing_shapes(points):
+    """The smallest circle, ellipse, and rounded rectangles (several corner radii) around a contour."""
+    found = []
+    (cx, cy), radius = cv2.minEnclosingCircle(points.astype(np.float32))
+    found.append(("circle", cx, cy, radius, radius, 0.0, 0.0))
+    hull = cv2.convexHull(points.astype(np.float32))
+    if len(hull) >= 5:
+        (cx, cy), (width, height), angle = cv2.fitEllipse(hull)
+        if min(width, height) >= 6:
+            found.append(("ellipse", cx, cy, width / 2, height / 2, angle, 0.0))
+    (cx, cy), (width, height), angle = cv2.minAreaRect(points.astype(np.float32))
+    if min(width, height) >= 6:
+        # Corner radii from sharp to round; the coverage test picks the one that fits.
+        for radius in [0.0, *np.geomspace(1, min(width, height) / 2 * 0.95, 16)]:
+            found.append(("rect", cx, cy, width / 2, height / 2, angle, float(radius)))
+    return found
+
+
+def fits_outline(distance):
+    distance = np.abs(distance)
+    return np.quantile(distance, 0.95) <= PRIMITIVE_TOLERANCE and distance.max() <= 2 * PRIMITIVE_TOLERANCE
+
+
+def shape_geometry(shape):
+    """Scene geometry and rotation for a fitted shape."""
+    kind, cx, cy, a, b, angle, radius = shape
+    angle = angle % 180
+    if kind != "circle" and abs(angle - 90) <= 0.5:
+        a, b, angle = b, a, 0.0
+    rotate = [round(angle, 2), round(cx, 1), round(cy, 1)] if 0.5 < angle < 179.5 and kind != "circle" else None
+    if kind == "circle":
+        geometry = {"type": "circle", "cx": round(cx, 1), "cy": round(cy, 1), "r": round(a, 1)}
+    elif kind == "ellipse":
+        geometry = {"type": "ellipse", "cx": round(cx, 1), "cy": round(cy, 1), "rx": round(a, 1), "ry": round(b, 1)}
+    else:
+        geometry = {"type": "rect", "x": round(cx - a, 1), "y": round(cy - b, 1), "width": round(2 * a, 1),
+                    "height": round(2 * b, 1), "rx": round(radius, 1), "ry": round(radius, 1)}
+    return geometry, rotate
+
+
+def hidden_shape(contour, position, top, factor):
+    """Geometry 2 tidy: a whole shape for a region partly covered by later regions, or None.
+
+    A whiteboard behind people, or a table under arms, is a rectangle the
+    artist drew whole and then covered. Its visible outline is the only
+    evidence; a circle, ellipse, or rounded rectangle is kept when it fits
+    that outline within PRIMITIVE_TOLERANCE, covers all of the region, and
+    adds area only where later regions or the canvas edge hide it. `top` is
+    the paint position on top at each upscaled pixel.
+    """
+    rows, columns = top.shape
+    tangent = np.roll(contour, -1, axis=0) - np.roll(contour, 1, axis=0)
+    normal = np.column_stack([tangent[:, 1], -tangent[:, 0]]) / np.maximum(
+        np.linalg.norm(tangent, axis=1, keepdims=True), 1e-9)
+    area = 0.5 * float((contour[:, 0] * np.roll(contour[:, 1], -1) - np.roll(contour[:, 0], -1) * contour[:, 1]).sum())
+    outside = (contour + normal * (1.0 / factor) * (1 if area > 0 else -1)) * factor
+    column, row = np.floor(outside[:, 0]).astype(int), np.floor(outside[:, 1]).astype(int)
+    inside = (column >= 0) & (row >= 0) & (column < columns) & (row < rows)
+    # Beyond the canvas edge counts as hidden: the picture crops the shape there.
+    visible = np.zeros(len(contour), bool)
+    visible[inside] = top[row[inside], column[inside]] <= position
+    if visible.all():
+        return None
+    if visible.sum() >= HIDDEN_MIN_POINTS and visible.mean() >= HIDDEN_MIN_VISIBLE:
+        candidates = shape_candidates(contour, visible)
+    else:
+        # Covered nearly all round, as a fill under its own outline is: the
+        # smallest enclosing shapes are candidates if they still follow most
+        # of the outline (a fill hidden by its border does; a shape hidden by
+        # a whole background could be anything), and the coverage test below
+        # keeps anything visible from changing.
+        candidates = [shape for shape in enclosing_shapes(contour)
+                      if np.quantile(np.abs(shape_distance(shape, contour)), 0.8) <= HIDDEN_TOLERANCE]
+    extent = float((contour.max(0) - contour.min(0)).max())
+    candidates = [shape for shape in candidates if max(shape[3], shape[4]) <= 0.75 * HIDDEN_SIZE * extent]
+    best = None
+    for shape in candidates:
+        polygon = shape_polygon(shape) * factor - 0.5
+        both = np.vstack([polygon, contour * factor - 0.5])
+        x0, y0 = np.maximum(np.floor(both.min(0)).astype(int) - 2, 0)
+        x1, y1 = np.minimum(np.ceil(both.max(0)).astype(int) + 3, (columns, rows))
+        if x1 <= x0 or y1 <= y0:
+            continue
+        own = np.zeros((y1 - y0, x1 - x0), np.uint8)
+        cv2.fillPoly(own, [np.round((contour * factor - 0.5 - (x0, y0)) * 16).astype(np.int32).reshape(-1, 1, 2)],
+                     1, shift=4)
+        mask = np.zeros_like(own)
+        cv2.fillPoly(mask, [np.round((polygon - (x0, y0)) * 16).astype(np.int32).reshape(-1, 1, 2)], 1, shift=4)
+        later = (top[y0:y1, x0:x1] > position).astype(np.uint8)
+        # Anything visible the shape misses or adds deeper than the fit tolerance.
+        allowance = HIDDEN_SLACK * factor * factor
+        depth = PRIMITIVE_TOLERANCE * factor
+        missed = own & (1 - mask) & (1 - later)
+        spill = mask & (1 - own) & (1 - later)
+        if missed.any() and int((cv2.distanceTransform(1 - mask, cv2.DIST_L2, 3)[missed > 0] > depth).sum()) > allowance:
+            continue
+        if spill.any() and int((cv2.distanceTransform(1 - own, cv2.DIST_L2, 3)[spill > 0] > depth).sum()) > allowance:
+            continue
+        kind, _, _, a, b, _, radius = shape
+        area = math.pi * a * b if kind != "rect" else 4 * a * b - (4 - math.pi) * radius * radius
+        # The shape that changes the fewest visible pixels wins; then the
+        # tightest, with a simpler kind winning a near tie.
+        score = (int(missed.sum() + spill.sum()),
+                 area * (1 + 0.02 * ["circle", "ellipse", "rect"].index(kind)))
+        if best is None or score < best[0]:
+            best = score, shape
+    return best[1] if best else None
+
+
+def bar_line(contour, canvas):
+    """Geometry 2 strokes: a thin straight bar (a chair leg) as (line geometry, stroke width), or None.
+
+    A bar's two long sides are straight and parallel: each is fitted as a
+    line over the middle of the bar (the ends may be cut at an angle or run
+    under other shapes), they must be within BAR_TAPER pixels of parallel
+    over the bar's length, and no point may stray more than TIDY_DEVIATION
+    from its side. The bar is at most MAX_BAR thick and BAR_RATIO times longer.
+    Ends on the canvas edge run past it, where the SVG clips them.
+    """
+    width, height = canvas
+    centre = contour.mean(axis=0)
+    with np.errstate(all="ignore"):
+        _, _, axes = np.linalg.svd(contour - centre, full_matrices=False)
+        along, across = (contour - centre) @ axes[0], (contour - centre) @ axes[1]
+    low, high = along.min(), along.max()
+    length = high - low
+    middle = np.abs(along - (low + high) / 2) <= 0.4 * length
+    sides = []
+    for side in (across > 0, across < 0):
+        points = contour[side & middle]
+        if len(points) < 10:
+            return None
+        sides.append(line_fit(points))
+    (centre_a, direction_a, _, deviation_a, _), (centre_b, direction_b, _, deviation_b, _) = sides
+    if direction_a @ direction_b < 0:
+        direction_b = -direction_b
+    taper = math.acos(min(1.0, float(direction_a @ direction_b))) * length
+    direction = unit(direction_a + direction_b)
+    normal = np.array([-direction[1], direction[0]])
+    thickness = abs(float((centre_b - centre_a) @ normal))
+    if (taper > BAR_TAPER or max(deviation_a, deviation_b) > TIDY_DEVIATION or not 1 <= thickness <= MAX_BAR
+            or length < BAR_RATIO * thickness):
+        return None
+    middle_point = (centre_a + centre_b) / 2
+    with np.errstate(all="ignore"):  # NumPy on macOS can warn spuriously inside matmul.
+        offsets = (contour - middle_point) @ direction
+    ends = [middle_point + direction * offsets.min(), middle_point + direction * offsets.max()]
+    for number, end in enumerate(ends):
+        if end[0] <= 1 or end[1] <= 1 or end[0] >= width - 1 or end[1] >= height - 1:
+            ends[number] = end + (1 if number else -1) * direction * thickness
+    (x1, y1), (x2, y2) = ends
+    return ({"type": "line", "x1": round(float(x1), 1), "y1": round(float(y1), 1),
+             "x2": round(float(x2), 1), "y2": round(float(y2), 1)}, round(thickness, 2))
+
+
 def underlaps(measured, order, outlines, transparent_holes):
     """Geometry 2: each region's outline extended UNDERLAP pixels under the regions painted after it.
 
@@ -1404,7 +1699,9 @@ def underlaps(measured, order, outlines, transparent_holes):
     region under the upper one closes both: the visible edge is always the
     upper region's exact traced edge. Edges against earlier regions and
     against transparency do not move. Returns {region id: new contour} for
-    the regions that changed, in source pixels.
+    the regions that changed, in source pixels; with tidy, a region whose
+    visible outline is a circle, ellipse, or rounded rectangle gets that
+    whole shape instead (hidden_shape), as a shape tuple.
     """
     factor = measured["factor"]
     width, height = measured["size"]
@@ -1439,6 +1736,11 @@ def underlaps(measured, order, outlines, transparent_holes):
         grow = cv2.dilate(own, disk) & later & (1 - own)
         if not grow.any():
             continue
+        if measured.get("tidy") and not transparent_holes[key]:
+            shape = hidden_shape(outlines[key]["contour"], position, top, factor)
+            if shape:
+                changed[key] = shape
+                continue
         contours, _ = cv2.findContours(own | grow, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
         contour = max(contours, key=cv2.contourArea).reshape(-1, 2).astype(np.float64)
         changed[key] = to_border(outset((contour + np.array([x0, y0]) + 0.5) / factor, 0.5 / factor, False),

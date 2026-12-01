@@ -110,8 +110,9 @@ class Handler(BaseHTTPRequestHandler):
         data = self.rfile.read(length)
         query = parse_qs(target.query)
         connection = query.get("connection", [""])[0]
-        # Straightening near-straight lines is on unless the page turns it off.
+        # Geometry 2 clean-up options are on unless the page turns them off.
         tidy = query.get("tidy", ["1"])[0] != "0"
+        strokes = query.get("strokes", ["1"])[0] != "0"
         config = self.server.connections.get(connection)
         if connection not in LOCAL and config is None:
             self.send_json(400, {"error": "Choose a configured connection."})
@@ -120,11 +121,11 @@ class Handler(BaseHTTPRequestHandler):
             self.send_json(429, {"error": "VectorLab is busy. Try again shortly."})
             return
         try:
-            self.generate(connection, config, data, tidy)
+            self.generate(connection, config, data, tidy, strokes)
         finally:
             self.server.slots.release()
 
-    def generate(self, connection, config, data, tidy=True):
+    def generate(self, connection, config, data, tidy=True, strokes=True):
         try:
             image = open_image(data)
         except ImageTooLarge as error:
@@ -155,7 +156,7 @@ class Handler(BaseHTTPRequestHandler):
                 image.save(normalized, "PNG")
                 if uses_outlines(config):
                     # VectorLab traces and fits the geometry; the model only names the parts.
-                    measured = outlines.measure(image, geometry_version(config), tidy=tidy)
+                    measured = outlines.measure(image, geometry_version(config), tidy=tidy, strokes=strokes)
                     marked = BytesIO()
                     outlines.mark_image(image, measured).save(marked, "PNG")
                     plan, model = label_parts(config, normalized.getvalue(), marked.getvalue(), *image.size,

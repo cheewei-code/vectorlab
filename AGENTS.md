@@ -94,6 +94,17 @@ Read [docs/ai-in-the-loop.md](docs/ai-in-the-loop.md) before adding any AI featu
    corner, so gentle arcs are not chorded. Lines snap to horizontal and
    vertical within 1 degree and to each other within 1.5 degrees, only while
    they stay within 1.25 px of the trace, and meet at exact intersections.
+   Tidy also completes partly covered regions (`hidden_shape`): outline
+   points are visible where they border an earlier region or transparency
+   and hidden under later regions or past the canvas edge. A circle,
+   ellipse, or rounded rectangle is fitted to the visible points (or, when
+   under a quarter is visible, the smallest enclosing shapes that still
+   follow 80% of the outline within 2 px), at most 1.5 times the region's
+   size, and kept only if what it misses or adds where nothing hides it is
+   no deeper than 0.75 px beyond 4 source pixels; the fewest changed visible
+   pixels wins. With `strokes` (`strokes=0` turns it off) `bar_line` draws a
+   region whose two long sides are straight and parallel (under 0.5 px of
+   taper), at most 6 px thick and 4 times longer, as a stroked `line`.
    Version 1 output must stay byte-for-byte unchanged.
 4. **Paint order comes from containment, not from the model.** Regions are
    drawn over the holes other regions fill (no hairline seams); holes that

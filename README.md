@@ -411,13 +411,23 @@ Options:
   hand); gives antialiasing slivers to the colours around them; traces shapes
   to pixel edges rather than pixel centres; and extends each region 1.5 px
   under the regions painted on top of it, so no hairline seams show between
-  neighbouring colours. With version 2 the page shows **Straighten
-  near-straight lines** (on by default): edges that are straight apart from
-  tracing noise become exact lines that meet at exact corners, lines within a
-  degree of horizontal or vertical are snapped, and nearly parallel lines of
-  one shape are made parallel. Curves that really bend are left as curves. It
-  is on for the Claude connections in the example while it is proven there;
-  Precise Trace and the other connections stay on version 1.
+  neighbouring colours. With version 2 the page shows two options, both on
+  by default:
+  - **Straighten lines and complete hidden shapes**: edges that are straight
+    apart from tracing noise become exact lines that meet at exact corners,
+    lines within a degree of horizontal or vertical are snapped, and nearly
+    parallel lines of one shape are made parallel; curves that really bend
+    stay curves. A shape partly covered by others (a seat under its outline,
+    the hole of a donut chart) becomes a whole rectangle, rounded rectangle,
+    circle, or ellipse when one matches what is visible, and changes no
+    visible pixel.
+  - **Draw thin bars as stroked lines**: straight bars of even width (chair
+    legs, legend lines, creases) become one `<line>` with a stroke width.
+    Recolour these with `stroke`, not `fill`; turn the option off for
+    fill-only output.
+
+  Version 2 is on for the Claude connections in the example while it is
+  proven there; Precise Trace and the other connections stay on version 1.
 - `reasoning_effort`: `none`, `low`, `medium`, or `high`, sent to an
   OpenAI-compatible server. On Ollama, `none` turns off the thinking phase of
   reasoning models such as Qwen; `low` did not shorten it in our tests.
