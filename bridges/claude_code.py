@@ -30,7 +30,7 @@ def main():
         f"Use the Read tool to view each of these images, in order:\n{listing}\n"
         f"The source canvas is {request['width']}x{request['height']} pixels.\n\n"
         f"{request['prompt']}\n\n"
-        "Reply with the scene JSON object only: no prose and no code fence."
+        "Reply with the JSON object only: no prose and no code fence."
     )
     timeout = max(20, float(request.get("timeout", 240)) - MARGIN)
     model = request.get("model")

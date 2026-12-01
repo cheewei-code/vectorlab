@@ -206,6 +206,11 @@ browser at 600 pixels on the longest side.
   antialiasing. Internal lines count as much as outlines, so a misplaced hand
   or a wrongly tilted object lowers it even inside a large opaque panel. This is
   the score Claude self-review uses to keep or discard a revision.
+- **Fine edges** repeats the edge check at the original's own size, up to 1600
+  pixels, with one pixel of tolerance. It shows flattened curves, cut corners,
+  and wobble that the 600-pixel check forgives: on Benchmark 01 Standard Trace
+  scores 98.9%, a scene copied from straight-line outlines 96.8%, and Codex
+  scenes 87 to 90%.
 - **Pixel match** compares the places where either image has drawn content,
   with both laid over white. It is the share of those pixels whose color matches
   the original within a small tolerance, at the same spot or up to two pixels
@@ -260,33 +265,48 @@ path that only partly lies inside it, so check the red highlight before
 accepting. Refinement edits one area per request, it is not a chat, and history
 resets when you generate again or change the image.
 
-### Traced outlines for Claude
+### Traced outlines: Claude names, VectorLab draws
 
-Claude reads what an illustration shows very well but places coordinates
-loosely when it estimates them from the picture. On Benchmark 01, Claude Opus
-5.5 scored 75 to 82% edge match from the image alone, whichever way the image
-was sent and at any effort level. A connection with `"outlines": true`
-therefore also receives measurements: VectorLab finds the image's flat colours
-(merging grain and antialiasing into the colour they belong to), traces the
-outline of every colour region, and lists the points in source pixels, about
-14 KB of text for Benchmark 01. The model chooses the structure and names the
-parts, and copies the geometry and colours from the measurements. With them,
-Claude scored 100% edge match on Benchmark 01 and on a mirrored, shifted copy,
-in about 30 seconds.
+Claude reads what an illustration shows very well, but it places coordinates
+loosely when it estimates them from the picture, and it cannot fit curves
+numerically. On Benchmark 01, Claude Opus 5.5 scored 75 to 82% edge match from
+the image alone, whichever way the image was sent and at any effort level.
+When it copied traced points instead, it wrote straight segments and dropped
+points, so curves and rounded corners came out faceted.
 
-Area refinement and self-review receive the outlines too; a refinement gets
-only the outlines near the selected area. The Claude API connection uses
+A connection with `"outlines": true` therefore splits the work:
+
+1. VectorLab finds the image's flat colours, merging grain and antialiasing
+   into the colour they belong to, and traces every colour region at up to 4x
+   resolution, so antialiased edges land to a fraction of a pixel.
+2. It fits each region: a circle, ellipse, or rounded rectangle when one fits
+   within 0.75 pixels, otherwise smooth cubic Bezier curves within half a pixel,
+   keeping sharp corners sharp and writing straight runs as lines.
+3. The model receives the image and a list of the regions (id, colour,
+   bounding box, coarse polygon) and replies only with named parts, such as
+   `{"id": "left-hand", "outlines": ["o12"]}`.
+4. VectorLab builds the scene: one group or shape per part, in the exact
+   colours. Regions are painted larger first and drawn over the holes that
+   other regions fill, so neighbours never leave hairline seams; holes that
+   show the transparent background stay holes. Paint order follows
+   containment, whatever order the model lists the parts in.
+
+On Benchmark 01 and a mirrored, shifted copy this gives 100% edge match, 100%
+fine edges, and 97.5 to 98.5% pixel match in about 10 seconds, with parts such
+as face, tablet, pointing-hand, eyes (two ellipses), and window-dots (three
+circles). Regions the model leaves out go to a part named "other" with a note,
+and a reply that names no traced region is an error.
+
+Area refinement and self-review receive the region list too; a refinement gets
+only the regions near the selected area. The Claude API connection uses
 outlines by default, a custom command or OpenAI-compatible connection opts in
-with `"outlines": true`, and Codex never receives them.
+with `"outlines": true`, and Codex never uses them.
 
-The scene follows the colour regions. For line art Claude typically draws one
-ink-coloured base shape, named lighter regions on top (face, hands, tablet
-screen), and named small details (eyes, brows, dots). Editing a part means
-editing its region, and lines between two parts belong to the shared base
-shape. Outlines are simplified to within about 1 pixel on Benchmark 01; busier
-images are simplified more to keep the listing under 2,500 points. Gradients
-and photographs have no flat regions to trace, so the outlines help little
-there.
+Lines that touch are one region, so in line art the connected ink (window
+frame, hair, and body outline on Benchmark 01) is a single `line-art` shape,
+and the lighter regions on top (face, hands, screen) are the parts you select.
+Gradients and photographs have no flat regions to trace, so this mode suits
+flat illustrations, icons, and line art.
 
 ### Claude self-review
 

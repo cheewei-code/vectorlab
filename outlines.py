@@ -1,93 +1,334 @@
-"""Measure an image's colour regions as text, so a model can copy exact geometry.
+"""Measure an image's colour regions and build exact, smooth scenes from them.
 
 Vision models read an illustration's meaning well but place coordinates
-loosely. VectorLab therefore traces the outline of every flat colour region
-and lists the points in source pixels; the model decides the structure and
-copies the geometry.
+loosely, and they cannot fit curves numerically. VectorLab therefore traces
+every flat colour region itself, fits smooth Bezier curves (or circles,
+ellipses, and rounded rectangles where they fit), and asks the model only to
+name the parts. `assemble` then builds the scene from the measured geometry.
 """
+import json
+import math
+
 import cv2
 import numpy as np
 from PIL import Image
 
+from vectorlab import primitive
+
 MAX_COLORS = 6
 SAME_COLOR = 24         # Largest channel difference between shades treated as one colour.
-MIN_SHARE = 0.005      # Colours covering less of the opaque area are merged into the nearest one.
-MIN_AREA = 20           # Outlines enclosing fewer pixels are dropped as noise.
-POINT_BUDGET = 2500     # Simplification grows until the listing fits this many points.
-TOLERANCES = (1.0, 1.5, 2.0, 3.0, 4.0)
+MIN_SHARE = 0.005       # Colours covering less of the opaque area are merged into the nearest one.
+MIN_AREA = 20           # Regions and holes enclosing fewer source pixels are dropped as noise.
+POINT_BUDGET = 2500     # The polygons in the prompt are simplified until they fit this many points.
+TOLERANCES = (1.5, 2.0, 3.0, 4.0, 6.0)
+UPSCALED_PIXELS = 16_000_000  # Tracing runs at up to 4x, within this many pixels.
+SPACING = 0.5           # Source pixels between resampled contour points.
+FIT_ERROR = 0.5         # Largest distance, in source pixels, between a fitted curve and the edge.
+PRIMITIVE_TOLERANCE = 0.75
+SMOOTHING = 1.0         # Gaussian sigma, in source pixels, that removes pixel stair-steps.
 
 
 def hex_color(rgb):
     return "#" + "".join(f"{int(round(value)):02x}" for value in rgb)
 
 
-def measure(image):
-    """Return {"colors": [...], "outlines": [...], "transparent": bool} for an RGBA image.
+def fmt(value):
+    return f"{value:.1f}".rstrip("0").rstrip(".") if abs(value) >= 0.05 else "0"
 
-    Each colour is {"hex", "share"} of the opaque area. Each outline is
-    {"id", "color", "hole_of", "bbox": (x0, y0, x1, y1), "points": [(x, y), ...]}.
-    """
-    rgba = np.asarray(image.convert("RGBA"))
-    opaque = rgba[:, :, 3] >= 128
-    count = int(opaque.sum())
-    if not count:
-        return {"colors": [], "outlines": [], "transparent": True}
-    pixels = rgba[:, :, :3][opaque].astype(np.float32)
 
-    # Median cut finds the main colours; rare ones (often antialiasing between
-    # two colours) are folded into the nearest remaining colour.
+# ---------- Colours and regions ----------
+
+def palette(pixels, count):
+    """The main colours of `pixels` (N x 3 float32): grain and antialiasing fold into the colour they belong to."""
     sample = Image.fromarray(pixels[None, :, :].astype(np.uint8), "RGB")
-    palette = np.array(sample.quantize(MAX_COLORS, Image.Quantize.MEDIANCUT).getpalette()[:MAX_COLORS * 3],
-                       np.float32).reshape(-1, 3)
-    # Texture and grain split one flat colour into near-identical shades; treat
-    # shades closer than SAME_COLOR as one colour.
+    colors = np.array(sample.quantize(MAX_COLORS, Image.Quantize.MEDIANCUT).getpalette()[:MAX_COLORS * 3],
+                      np.float32).reshape(-1, 3)
     merged = []
-    for color in palette:
+    for color in colors:
         if all(np.abs(color - other).max() > SAME_COLOR for other in merged):
             merged.append(color)
-    palette = np.array(merged, np.float32)
+    colors = np.array(merged, np.float32)
     while True:
-        nearest = np.argmin(((pixels[:, None, :] - palette[None, :, :]) ** 2).sum(-1), axis=1)
-        shares = np.bincount(nearest, minlength=len(palette)) / count
+        nearest = np.argmin(((pixels[:, None, :] - colors[None, :, :]) ** 2).sum(-1), axis=1)
+        shares = np.bincount(nearest, minlength=len(colors)) / count
         keep = shares >= MIN_SHARE
-        if keep.all() or keep.sum() == 0:
+        if keep.all() or not keep.any():
             break
-        palette = palette[keep]
-    # Each colour is the median of the pixels it claims, which ignores antialiasing.
-    colors = [np.median(pixels[nearest == index], axis=0) for index in range(len(palette))]
+        colors = colors[keep]
+    # The median of the pixels each colour claims ignores antialiasing.
+    colors = np.array([np.median(pixels[nearest == index], axis=0) for index in range(len(colors))], np.float32)
+    return colors, shares
+
+
+def upscaled_labels(rgba, colors):
+    """Label every pixel of a bicubic upscale with its nearest colour (-1 transparent).
+
+    Upscaling turns antialiased edge pixels into a sub-pixel position for the
+    boundary between two colours, so traced edges are accurate to a fraction
+    of a source pixel.
+    """
+    height, width = rgba.shape[:2]
+    factor = max(1, min(4, int(math.sqrt(UPSCALED_PIXELS / (width * height)))))
+    rgb = rgba[:, :, :3].copy()
+    alpha = rgba[:, :, 3]
+    transparent = alpha < 128
+    if transparent.any() and (~transparent).any():
+        # Give transparent pixels the colour of the nearest opaque pixel, so
+        # interpolation near the silhouette does not blend in black.
+        _, nearest = cv2.distanceTransformWithLabels(transparent.astype(np.uint8), cv2.DIST_L2, 3,
+                                                     labelType=cv2.DIST_LABEL_PIXEL)
+        opaque = np.argwhere(~transparent)
+        source = opaque[np.clip(nearest - 1, 0, len(opaque) - 1)]
+        rgb = rgb[source[:, :, 0], source[:, :, 1]]
+    size = (width * factor, height * factor)
+    rgb = cv2.resize(rgb, size, interpolation=cv2.INTER_CUBIC).astype(np.int32)
+    alpha = cv2.resize(alpha, size, interpolation=cv2.INTER_CUBIC)
+    best = np.full(rgb.shape[:2], np.iinfo(np.int32).max, np.int32)
+    labels = np.zeros(rgb.shape[:2], np.int16)
+    for index, color in enumerate(colors.astype(np.int32)):
+        distance = ((rgb - color) ** 2).sum(-1)
+        closer = distance < best
+        best[closer] = distance[closer]
+        labels[closer] = index
+    labels[alpha < 128] = -1
+    return labels, factor
+
+
+# ---------- Curve fitting ----------
+
+def resample(points, spacing):
+    """Resample a closed polyline to points `spacing` apart."""
+    closed = np.vstack([points, points[:1]])
+    steps = np.linalg.norm(np.diff(closed, axis=0), axis=1)
+    distance = np.concatenate([[0], np.cumsum(steps)])
+    count = max(8, int(distance[-1] / spacing))
+    at = np.linspace(0, distance[-1], count, endpoint=False)
+    return np.column_stack([np.interp(at, distance, closed[:, 0]), np.interp(at, distance, closed[:, 1])])
+
+
+def smooth(points, sigma, closed):
+    """Gaussian smoothing along the curve; open runs keep their end points."""
+    radius = int(3 * sigma) + 1
+    if len(points) <= radius + 2:
+        return points
+    kernel = np.exp(-0.5 * (np.arange(-radius, radius + 1) / sigma) ** 2)
+    kernel /= kernel.sum()
+    if closed:
+        padded = np.vstack([points[-radius:], points, points[:radius]])
+    else:
+        padded = np.vstack([2 * points[0] - points[radius:0:-1], points, 2 * points[-1] - points[-2:-radius - 2:-1]])
+    result = np.column_stack([np.convolve(padded[:, axis], kernel, mode="valid") for axis in (0, 1)])
+    return result
+
+
+def turning(points, step):
+    """Turning angle at each point of a closed curve, using chords `step` points long."""
+    before = points - np.roll(points, step, axis=0)
+    after = np.roll(points, -step, axis=0) - points
+    cross = before[:, 0] * after[:, 1] - before[:, 1] * after[:, 0]
+    dot = (before * after).sum(axis=1)
+    return np.abs(np.arctan2(cross, dot))
+
+
+def corners(points):
+    """Indices of sharp corners: the direction changes within a very short distance.
+
+    A tight curve turns gradually (its turning grows with the chord length);
+    a corner turns all at once, so the short-chord and long-chord angles agree.
+    """
+    wide, narrow = max(2, int(4 / SPACING)), max(1, int(1.5 / SPACING))
+    angle_wide, angle_narrow = turning(points, wide), turning(points, narrow)
+    candidate = (angle_wide > math.radians(40)) & (angle_narrow > 0.6 * angle_wide)
+    found = []
+    for index in np.flatnonzero(candidate):
+        window = np.arange(index - wide, index + wide + 1) % len(points)
+        if angle_wide[index] >= angle_wide[window].max() and all(
+                min(abs(index - other), len(points) - abs(index - other)) > wide for other in found):
+            found.append(int(index))
+    return sorted(found)
+
+
+def bezier(control, t):
+    mt = 1 - t
+    return ((mt ** 3)[:, None] * control[0] + (3 * mt * mt * t)[:, None] * control[1]
+            + (3 * mt * t * t)[:, None] * control[2] + (t ** 3)[:, None] * control[3])
+
+
+def fit_bezier(points, start, end, parameters):
+    """Least-squares cubic with fixed end points and tangent directions (Schneider)."""
+    first, last = points[0], points[-1]
+    t = parameters
+    b1, b2 = 3 * (1 - t) ** 2 * t, 3 * (1 - t) * t ** 2
+    a1, a2 = start[None, :] * b1[:, None], end[None, :] * b2[:, None]
+    c = np.array([[(a1 * a1).sum(), (a1 * a2).sum()], [(a1 * a2).sum(), (a2 * a2).sum()]])
+    base = bezier(np.array([first, first, last, last]), t)
+    x = np.array([((points - base) * a1).sum(), ((points - base) * a2).sum()])
+    length = np.linalg.norm(last - first)
+    try:
+        alpha = np.linalg.solve(c, x)
+    except np.linalg.LinAlgError:
+        alpha = np.array([length / 3, length / 3])
+    if alpha.min() < 1e-6 * length or not np.isfinite(alpha).all():
+        alpha = np.array([length / 3, length / 3])
+    return np.array([first, first + start * alpha[0], last + end * alpha[1], last])
+
+
+def reparameterize(points, control, parameters):
+    """One Newton step moving each parameter to the curve point nearest its sample."""
+    t = parameters
+    mt = 1 - t
+    d1 = (3 * mt[:, None] ** 2 * (control[1] - control[0]) + 6 * (mt * t)[:, None] * (control[2] - control[1])
+          + 3 * t[:, None] ** 2 * (control[3] - control[2]))
+    d2 = 6 * mt[:, None] * (control[2] - 2 * control[1] + control[0]) + 6 * t[:, None] * (
+        control[3] - 2 * control[2] + control[1])
+    difference = bezier(control, t) - points
+    numerator = (difference * d1).sum(axis=1)
+    denominator = (d1 * d1).sum(axis=1) + (difference * d2).sum(axis=1)
+    step = np.divide(numerator, denominator, out=np.zeros_like(numerator), where=np.abs(denominator) > 1e-9)
+    return np.clip(t - step, 0, 1)
+
+
+def unit(vector):
+    length = np.linalg.norm(vector)
+    return vector / length if length > 1e-9 else np.array([1.0, 0.0])
+
+
+def fit_run(points, start, end, depth=0):
+    """Fit an open run of points with cubic Beziers within FIT_ERROR; returns control point arrays."""
+    if len(points) < 3:
+        length = np.linalg.norm(points[-1] - points[0])
+        return [np.array([points[0], points[0] + start * length / 3, points[-1] + end * length / 3, points[-1]])]
+    steps = np.linalg.norm(np.diff(points, axis=0), axis=1)
+    parameters = np.concatenate([[0], np.cumsum(steps)]) / max(steps.sum(), 1e-9)
+    for _ in range(6):
+        control = fit_bezier(points, start, end, parameters)
+        errors = np.linalg.norm(bezier(control, parameters) - points, axis=1)
+        if errors.max() <= FIT_ERROR:
+            return [control]
+        parameters = reparameterize(points, control, parameters)
+    split = int(np.argmax(errors[1:-1])) + 1 if depth < 40 else len(points) // 2
+    split = min(max(split, 1), len(points) - 2)
+    middle = unit(points[split - 1] - points[split + 1])
+    return fit_run(points[:split + 1], start, middle, depth + 1) + fit_run(points[split:], -middle, end, depth + 1)
+
+
+def fit_closed(points):
+    """Smooth closed path data through a traced contour, keeping its sharp corners."""
+    points = resample(points, SPACING)
+    found = corners(smooth(points, 0.5 / SPACING, True))
+    smoothed = smooth(points, SMOOTHING / SPACING, True)
+    tangent_step = max(2, int(2 / SPACING))
+    if not found:
+        # A smooth loop: break it in two with matching tangents.
+        breaks, sharp = [0, len(points) // 2], False
+    else:
+        breaks, sharp = found, True
+    segments = []
+    for number, begin in enumerate(breaks):
+        finish = breaks[(number + 1) % len(breaks)]
+        indices = np.arange(begin, finish + (len(points) if finish <= begin else 0) + 1) % len(points)
+        run = smoothed[indices] if not sharp else smooth(points[indices], SMOOTHING / SPACING, False)
+        if sharp:
+            start = unit(run[min(tangent_step, len(run) - 1)] - run[0])
+            end = unit(run[max(len(run) - 1 - tangent_step, 0)] - run[-1])
+        else:
+            start = unit(smoothed[(begin + tangent_step) % len(points)] - smoothed[begin - tangent_step])
+            end = -unit(smoothed[(finish + tangent_step) % len(points)] - smoothed[finish - tangent_step])
+        segments.extend(fit_run(run, start, end))
+    commands = [f"M{fmt(segments[0][0][0])} {fmt(segments[0][0][1])}"]
+    for control in segments:
+        chord = control[3] - control[0]
+        length = np.linalg.norm(chord)
+        normal = np.array([-chord[1], chord[0]]) / max(length, 1e-9)
+        if length > 0 and max(abs((control[1] - control[0]) @ normal), abs((control[2] - control[0]) @ normal)) < 0.25:
+            commands.append(f"L{fmt(control[3][0])} {fmt(control[3][1])}")
+        else:
+            commands.append("C" + " ".join(f"{fmt(x)} {fmt(y)}" for x, y in control[1:]))
+    return " ".join(commands) + "Z"
+
+
+def shape_of(contour):
+    """A circle, ellipse, or rounded rectangle when one fits the contour, else None."""
+    with np.errstate(all="ignore"):  # NumPy on macOS can warn spuriously inside matmul.
+        found = primitive(contour.astype(np.float32).reshape(-1, 1, 2), PRIMITIVE_TOLERANCE)
+    if not found:
+        return None
+    tag, attributes = found
+    values = {key: float(value) for key, value in attributes.items() if key != "transform"}
+    rotate = None
+    if "transform" in attributes:
+        angle, x, y = (float(value) for value in attributes["transform"][7:-1].split())
+        turn = angle % 180
+        if abs(turn - 90) <= 0.5:
+            # A quarter turn: swap the axes instead of rotating.
+            if tag == "rect":
+                cx, cy = values["x"] + values["width"] / 2, values["y"] + values["height"] / 2
+                values.update(x=cx - values["height"] / 2, y=cy - values["width"] / 2,
+                              width=values["height"], height=values["width"])
+            elif tag == "ellipse":
+                values.update(rx=values["ry"], ry=values["rx"])
+        elif 0.5 < turn < 179.5:
+            rotate = [round(angle, 2), round(x, 1), round(y, 1)]
+    geometry = {"type": tag, **{key: round(value, 1) for key, value in values.items()}}
+    if tag == "rect":
+        geometry["ry"] = geometry["rx"]
+    return geometry, rotate
+
+
+# ---------- Measurement ----------
+
+def measure(image):
+    """Trace the colour regions of an RGBA image.
+
+    Returns {"colors", "outlines", "transparent", "tolerance", "size"}. Each
+    outline is {"id", "color", "hole_of", "bbox", "area", "points" (a coarse
+    polygon for prompts), "contour" (source pixels)}.
+    """
+    rgba = np.asarray(image.convert("RGBA"))
+    height, width = rgba.shape[:2]
+    opaque = rgba[:, :, 3] >= 128
+    count = int(opaque.sum())
+    result = {"colors": [], "outlines": [], "transparent": True, "tolerance": TOLERANCES[0],
+              "size": (width, height)}
+    if not count:
+        return result
+    colors, shares = palette(rgba[:, :, :3][opaque].astype(np.float32), count)
+    labels, factor = upscaled_labels(rgba, colors)
     order = np.argsort(-shares)
 
-    labels = np.full(opaque.shape, -1, np.int16)
-    labels[opaque] = nearest
     found = []
     for index in order:
         mask = (labels == index).astype(np.uint8) * 255
         contours, hierarchy = cv2.findContours(mask, cv2.RETR_CCOMP, cv2.CHAIN_APPROX_NONE)
         for position, contour in enumerate(contours):
-            if cv2.contourArea(contour) < MIN_AREA:
+            # Upscaled pixel centres back to source pixels.
+            points = (contour.reshape(-1, 2).astype(np.float64) + 0.5) / factor
+            area = cv2.contourArea(points.astype(np.float32))
+            if area < MIN_AREA:
                 continue
-            found.append((hex_color(colors[index]), contour, position, hierarchy[0][position][3]))
-
+            found.append({"color": hex_color(colors[index]), "key": (int(index), position),
+                          "parent": (int(index), int(hierarchy[0][position][3])) if hierarchy[0][position][3] >= 0
+                          else None, "contour": points, "area": float(area)})
     for tolerance in TOLERANCES:
-        simplified = [cv2.approxPolyDP(contour, tolerance, True) for _, contour, _, _ in found]
-        if sum(len(poly) for poly in simplified) <= POINT_BUDGET:
+        polygons = [cv2.approxPolyDP(item["contour"].astype(np.float32).reshape(-1, 1, 2), tolerance, True)
+                    for item in found]
+        if sum(len(polygon) for polygon in polygons) <= POINT_BUDGET:
             break
-    outlines = []
-    ids = {}
-    for (color, contour, position, parent), poly in zip(found, simplified):
-        key = (color, position)
-        ids[key] = f"o{len(outlines) + 1}"
-        x, y, w, h = cv2.boundingRect(contour)
-        outlines.append({"id": ids[key], "color": color, "parent": (color, parent) if parent >= 0 else None,
-                         "bbox": (x, y, x + w, y + h), "points": [tuple(int(v) for v in p[0]) for p in poly]})
-    for outline in outlines:
-        outline["hole_of"] = ids.get(outline.pop("parent"))
-    return {
-        "colors": [{"hex": hex_color(colors[index]), "share": float(shares[index])} for index in order],
-        "outlines": outlines,
-        "transparent": bool((rgba[:, :, 3] < 128).mean() >= 0.01),
-        "tolerance": tolerance,
-    }
+    ids = {item["key"]: f"o{number}" for number, item in enumerate(found, 1)}
+    for item, polygon in zip(found, polygons):
+        x0, y0 = item["contour"].min(axis=0)
+        x1, y1 = item["contour"].max(axis=0)
+        result["outlines"].append({
+            "id": ids[item["key"]], "color": item["color"], "hole_of": ids.get(item["parent"]),
+            "bbox": (int(x0), int(y0), int(math.ceil(x1)), int(math.ceil(y1))), "area": item["area"],
+            "points": [(int(round(x)), int(round(y))) for x, y in polygon.reshape(-1, 2)],
+            "contour": item["contour"],
+        })
+    result.update(
+        colors=[{"hex": hex_color(colors[index]), "share": float(shares[index])} for index in order],
+        transparent=bool((rgba[:, :, 3] < 128).mean() >= 0.01), tolerance=tolerance)
+    result["alpha"] = rgba[:, :, 3]
+    return result
 
 
 def describe(measured, box=None):
@@ -108,3 +349,175 @@ def describe(measured, box=None):
         points = " ".join(f"{x},{y}" for x, y in outline["points"])
         lines.append(f"{outline['id']} {outline['color']} {kind}, bbox {x0},{y0} to {x1},{y1}: {points}")
     return "\n".join(lines)
+
+
+# ---------- Building a scene from named parts ----------
+
+def clean_id(value, used, fallback):
+    text = "".join(ch if ch.isascii() and (ch.isalnum() or ch in "-_") else "-" for ch in str(value or ""))
+    text = text.strip("-_")[:56]
+    if not text or not text[0].isalpha():
+        text = fallback
+    candidate, number = text, 2
+    while candidate in used:
+        candidate, number = f"{text}-{number}", number + 1
+    used.add(candidate)
+    return candidate
+
+
+def read_plan(plan, measured):
+    """Map each region outline to a part name from the model's plan; returns (parts, notes).
+
+    Holes are not parts; they follow their region. Regions the plan leaves out
+    go to a part named "other". Unknown and repeated outline ids are ignored.
+    """
+    regions = [outline["id"] for outline in measured["outlines"] if not outline["hole_of"]]
+    known = set(regions)
+    entries = plan.get("parts") if isinstance(plan, dict) else None
+    if not isinstance(entries, list):
+        raise ValueError("The reply has no parts list.")
+    used, owner, parts = set(), {}, []
+    for number, entry in enumerate(entries, 1):
+        if not isinstance(entry, dict) or not isinstance(entry.get("outlines"), list):
+            continue
+        members = [value for value in entry["outlines"]
+                   if isinstance(value, str) and value in known and value not in owner]
+        if not members:
+            continue
+        name = clean_id(entry.get("id"), used, f"part-{number}")
+        for value in members:
+            owner[value] = name
+        parts.append(name)
+    if not owner:
+        raise ValueError("The reply named none of the traced outlines.")
+    notes = []
+    missing = [value for value in regions if value not in owner]
+    if missing:
+        name = clean_id("other", used, "other")
+        for value in missing:
+            owner[value] = name
+        parts.append(name)
+        notes.append(f"{len(missing)} traced {'region was' if len(missing) == 1 else 'regions were'} "
+                     f"not named, so {'it is' if len(missing) == 1 else 'they are'} in the part \"other\".")
+    return parts, owner, notes
+
+
+def transparent_inside(contour, alpha):
+    """Whether a hole contains transparent pixels, so it must stay a hole."""
+    height, width = alpha.shape
+    mask = np.zeros((height, width), np.uint8)
+    cv2.fillPoly(mask, [np.round(contour).astype(np.int32)], 1)
+    return int(((alpha < 128) & (mask > 0)).sum()) >= MIN_AREA
+
+
+def assemble(measured, plan, title=None):
+    """Build a scene from the measured regions, grouped into the plan's named parts.
+
+    Regions are painted largest first, each without the holes that other
+    regions fill, so neighbours overlap instead of leaving hairline seams.
+    Holes that show the transparent background stay holes. Part groups are
+    ordered so a region is always painted before the regions inside it.
+    """
+    width, height = measured["size"]
+    parts, owner, notes = read_plan(plan, measured)
+    outlines = {outline["id"]: outline for outline in measured["outlines"]}
+    holes = {}
+    for outline in measured["outlines"]:
+        if outline["hole_of"]:
+            holes.setdefault(outline["hole_of"], []).append(outline)
+    regions = [outline for outline in measured["outlines"] if not outline["hole_of"]]
+
+    nodes = {}
+    covered = {}  # region id -> holes painted over by later regions
+    for region in regions:
+        kept = [hole for hole in holes.get(region["id"], []) if transparent_inside(hole["contour"], measured["alpha"])]
+        covered[region["id"]] = [hole for hole in holes.get(region["id"], []) if hole not in kept]
+        shape = None if kept else shape_of(region["contour"])
+        style = {"fill": region["color"]}
+        if shape:
+            geometry, rotate = shape
+            node = {"style": style, "geometry": geometry}
+            if rotate:
+                node["rotate"] = rotate
+        else:
+            data = " ".join([fit_closed(region["contour"]), *(fit_closed(hole["contour"]) for hole in kept)])
+            if kept:
+                style["fill-rule"] = "evenodd"
+            node = {"style": style, "geometry": {"type": "path", "d": data}}
+        nodes[region["id"]] = node
+
+    # Region B must follow region A when B lies inside a hole A paints over.
+    after = {region["id"]: set() for region in regions}
+    for region in regions:
+        for hole in covered[region["id"]]:
+            x0, y0, x1, y1 = hole["bbox"]
+            polygon = hole["contour"].astype(np.float32).reshape(-1, 1, 2)
+            for other in regions:
+                bx0, by0, bx1, by1 = other["bbox"]
+                if other is region or bx0 < x0 - 1 or by0 < y0 - 1 or bx1 > x1 + 1 or by1 > y1 + 1:
+                    continue
+                inside = cv2.pointPolygonTest(polygon, tuple(float(v) for v in other["contour"].mean(axis=0)), False)
+                if inside >= 0:
+                    after[region["id"]].add(other["id"])
+
+    def topological(items, edges, priority):
+        """Kahn's algorithm, preferring higher priority; None if there is a cycle."""
+        incoming = {item: 0 for item in items}
+        for item in items:
+            for target in edges[item]:
+                incoming[target] += 1
+        ready = sorted((item for item in items if not incoming[item]), key=priority)
+        ordered = []
+        while ready:
+            item = ready.pop(0)
+            ordered.append(item)
+            for target in edges[item]:
+                incoming[target] -= 1
+                if not incoming[target]:
+                    ready.append(target)
+            ready.sort(key=priority)
+        return ordered if len(ordered) == len(items) else None
+
+    area = {region["id"]: region["area"] for region in regions}
+    part_edges = {part: set() for part in parts}
+    for source, targets in after.items():
+        for target in targets:
+            if owner[source] != owner[target]:
+                part_edges[owner[source]].add(owner[target])
+    largest = {part: max(area[key] for key in owner if owner[key] == part) for part in parts}
+    part_order = topological(parts, part_edges, lambda part: -largest[part])
+    if part_order:
+        sequence = [(part, sorted((key for key in owner if owner[key] == part), key=lambda key: -area[key]))
+                    for part in part_order]
+        # Within a part, containment still decides the order.
+        sequence = [(part, topological(members, {key: after[key] & set(members) for key in members},
+                                       lambda key: -area[key])) for part, members in sequence]
+    else:
+        # Parts nest inside each other both ways; split them into consecutive runs.
+        ordered = topological([region["id"] for region in regions], after, lambda key: -area[key])
+        sequence = []
+        for key in ordered:
+            if sequence and sequence[-1][0] == owner[key]:
+                sequence[-1][1].append(key)
+            else:
+                sequence.append((owner[key], [key]))
+        notes.append("Some parts overlap each other in both directions, so they are split into several groups.")
+
+    used = set()
+    layers = []
+    for part, members in sequence:
+        name = clean_id(part, used, "part")
+        if len(members) == 1:
+            layers.append({"id": name, **nodes[members[0]]})
+            continue
+        children = [{"id": clean_id(f"{name}-{number}", used, "shape"), **nodes[key]}
+                    for number, key in enumerate(members, 1)]
+        layers.append({"id": name, "children": children})
+    scene = {"version": 1, "width": width, "height": height, "layers": layers}
+    if isinstance(title, str) and title.strip():
+        scene["title"] = title.strip()[:200]
+    return scene, notes
+
+
+def plan_text(plan):
+    return json.dumps(plan, separators=(",", ":"))

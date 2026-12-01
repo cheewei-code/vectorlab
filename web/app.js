@@ -19,6 +19,8 @@ const MAX_HISTORY = 20;
 const MAX_SELECTION_POINTS = 2000;
 const SCORE_SIDE = 600;          // Longest side, in pixels, used to score outputs.
 const MATCH_RADIUS = 2;          // Pixels of shift, at the scoring size, that still count as a match.
+const FINE_SIDE = 1600;          // Longest side for the fine edge check (the source size, up to this).
+const FINE_RADIUS = 1;           // Pixels of shift, at the fine size, that still count as a match.
 const EDGE_STEP = 48;            // Colour step between neighbouring pixels that counts as a drawn edge.
 const REVIEW_REGIONS = 3;        // Regions with the most edge differences sent to each review round.
 const REVIEW_BUDGET = 480;       // Seconds from the start of generation; no review round starts after it.
@@ -26,9 +28,11 @@ const REVIEW_CALL_LIMIT = 180;   // The server's limit for one review call.
 const MIN_REVIEW_TIME = 60;      // A review round needs at least this many seconds of budget left.
 const MIN_GAIN = 0.001;          // A review revision is kept only if edge match rises by 0.1 points or more.
 const SCORE_HELP = "Edge match: how well the drawn edges (lines and colour boundaries) line up with the "
-  + "original, as the balance of missing and extra edges. Pixel match: of the pixels where either image has "
-  + "drawn content, the share whose colour matches the original. Shape overlap: intersection over union of "
-  + "the opaque areas. All are measured at 600 px on the longest side and allow 2 pixels of shift there.";
+  + "original, as the balance of missing and extra edges. Fine edges: the same check at the original's own "
+  + "size (up to 1600 px) with 1 pixel of tolerance, which catches flattened curves and wobble. Pixel match: "
+  + "of the pixels where either image has drawn content, the share whose colour matches the original. Shape "
+  + "overlap: intersection over union of the opaque areas. Except for fine edges, all are measured at 600 px "
+  + "on the longest side and allow 2 pixels of shift there.";
 const modes = new Map();
 // Two linked views of the same image. Each stage is sized to the image at the
 // shared scale; the selection overlay's viewBox is the image in source pixels.
@@ -138,9 +142,11 @@ function refreshOutput() {
 
 const percent = value => `${(value * 100).toFixed(1)}%`;
 
-function sourcePixels() {
-  if (sourceSample?.token !== imageToken) {
-    const factor = Math.min(1, SCORE_SIDE / Math.max(imageSize.width, imageSize.height));
+// Source pixels with the longest side at most `side`, cached per image and size.
+function sourcePixels(side = SCORE_SIDE) {
+  if (sourceSample?.token !== imageToken) sourceSample = {token: imageToken, sizes: new Map()};
+  if (!sourceSample.sizes.has(side)) {
+    const factor = Math.min(1, side / Math.max(imageSize.width, imageSize.height));
     const width = Math.max(1, Math.round(imageSize.width * factor));
     const height = Math.max(1, Math.round(imageSize.height * factor));
     const canvas = document.createElement("canvas");
@@ -148,9 +154,53 @@ function sourcePixels() {
     canvas.height = height;
     const context = canvas.getContext("2d", {willReadFrequently: true});
     context.drawImage(original, 0, 0, width, height);
-    sourceSample = {token: imageToken, pixels: context.getImageData(0, 0, width, height)};
+    sourceSample.sizes.set(side, context.getImageData(0, 0, width, height));
   }
-  return sourceSample.pixels;
+  return sourceSample.sizes.get(side);
+}
+
+// Both images laid over white, as RGB.
+function overWhite(data) {
+  const out = new Uint8ClampedArray(data.length / 4 * 3);
+  for (let i = 0, j = 0; i < data.length; i += 4, j += 3) {
+    for (let k = 0; k < 3; k += 1) out[j + k] = 255 - (255 - data[i + k]) * data[i + 3] / 255;
+  }
+  return out;
+}
+
+// Edge match: an F-score of source edges found in the render (recall) and
+// render edges that the source supports (precision), within `radius`.
+// `errors` marks the edges that have no partner.
+function edgeMatch(a, b, width, height, radius) {
+  const sourceEdges = edgeMap(a, width, height);
+  const renderEdges = edgeMap(b, width, height);
+  const nearSource = dilate(sourceEdges, width, height, radius);
+  const nearRender = dilate(renderEdges, width, height, radius);
+  const errors = new Uint8Array(width * height);
+  let sourceCount = 0, renderCount = 0, found = 0, supported = 0;
+  for (let p = 0; p < errors.length; p += 1) {
+    if (sourceEdges[p]) {
+      sourceCount += 1;
+      if (nearRender[p]) found += 1;
+      else errors[p] = 1;
+    }
+    if (renderEdges[p]) {
+      renderCount += 1;
+      if (nearSource[p]) supported += 1;
+      else errors[p] = 1;
+    }
+  }
+  const recall = sourceCount ? found / sourceCount : 1;
+  const precision = renderCount ? supported / renderCount : 1;
+  return {score: recall + precision ? 2 * recall * precision / (recall + precision) : 0, errors};
+}
+
+// Edge match at the source's own size with one pixel of tolerance, which
+// shows flattened curves and wobble that the 600 px check forgives.
+async function fineEdges(svg) {
+  const {width, height, data} = sourcePixels(FINE_SIDE);
+  const render = (await rasterize(svg, width, height)).getContext("2d").getImageData(0, 0, width, height).data;
+  return edgeMatch(overWhite(data), overWhite(render), width, height, FINE_RADIUS).score;
 }
 
 // Mark pixels where the colour steps sharply to the right or downward neighbour.
@@ -233,16 +283,8 @@ async function measure(svg, radius = MATCH_RADIUS) {
   const {width, height, data: s} = sourcePixels();
   const r = (await rasterize(svg, width, height)).getContext("2d").getImageData(0, 0, width, height).data;
   const pixels = s.length / 4;
-  // Both images laid over white, as RGB.
-  const flat = data => {
-    const out = new Uint8ClampedArray(pixels * 3);
-    for (let i = 0, j = 0; i < data.length; i += 4, j += 3) {
-      for (let k = 0; k < 3; k += 1) out[j + k] = 255 - (255 - data[i + k]) * data[i + 3] / 255;
-    }
-    return out;
-  };
-  const a = flat(s);
-  const b = flat(r);
+  const a = overWhite(s);
+  const b = overWhite(r);
   // True when pixel `p` of `x` matches `y` at the same spot or one pixel away,
   // so antialiasing and sub-pixel shifts are not counted as mismatches.
   const near = (x, y, p) => {
@@ -276,34 +318,14 @@ async function measure(svg, radius = MATCH_RADIUS) {
       if (near(a, b, p) && near(b, a, p)) matched += 1;
     }
   }
-  // Edge match: an F-score of source edges found in the render (recall) and
-  // render edges that the source supports (precision), within `radius`.
-  const sourceEdges = edgeMap(a, width, height);
-  const renderEdges = edgeMap(b, width, height);
-  const nearSource = dilate(sourceEdges, width, height, radius);
-  const nearRender = dilate(renderEdges, width, height, radius);
-  const errors = new Uint8Array(pixels);
-  let sourceCount = 0, renderCount = 0, found = 0, supported = 0;
-  for (let p = 0; p < pixels; p += 1) {
-    if (sourceEdges[p]) {
-      sourceCount += 1;
-      if (nearRender[p]) found += 1;
-      else errors[p] = 1;
-    }
-    if (renderEdges[p]) {
-      renderCount += 1;
-      if (nearSource[p]) supported += 1;
-      else errors[p] = 1;
-    }
-  }
-  const recall = sourceCount ? found / sourceCount : 1;
-  const precision = renderCount ? supported / renderCount : 1;
+  const edge = edgeMatch(a, b, width, height, radius);
   return {
-    edges: recall + precision ? 2 * recall * precision / (recall + precision) : 0,
+    edges: edge.score,
+    fine: await fineEdges(svg),
     pixels: content ? matched / content : 1,
     shape: transparent >= pixels * 0.01 && union ? overlap / union : null,
     covers: transparent ? covered / transparent : 0,
-    regions: differenceRegions(errors, width, height),
+    regions: differenceRegions(edge.errors, width, height),
   };
 }
 
@@ -320,7 +342,7 @@ function ensureScore(output) {
 }
 
 function scoreText(score) {
-  return `Edge match ${percent(score.edges)} · Pixel match ${percent(score.pixels)}`
+  return `Edge match ${percent(score.edges)} · Fine edges ${percent(score.fine)} · Pixel match ${percent(score.pixels)}`
     + (score.shape === null ? "" : ` · Shape overlap ${percent(score.shape)}`);
 }
 

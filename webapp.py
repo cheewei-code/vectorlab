@@ -16,9 +16,9 @@ import xml.etree.ElementTree as ET
 from jsonschema import ValidationError
 from PIL import Image, ImageOps, UnidentifiedImageError
 
-from providers import (REVIEW_TIMEOUT, ProviderError, generate_scene, load_connections, refine_prompt,
-                       refine_scene, review_prompt, review_rounds, review_scene, supports_refine,
-                       uses_outlines, validate_connections)
+from providers import (REVIEW_TIMEOUT, ProviderError, generate_scene, label_parts, load_connections,
+                       refine_prompt, refine_scene, review_prompt, review_rounds, review_scene,
+                       supports_refine, uses_outlines, validate_connections)
 import outlines
 import refine
 from scene import remove_backgrounds, render_scene
@@ -190,10 +190,19 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 normalized = BytesIO()
                 image.save(normalized, "PNG")
-                measured = outlines.describe(outlines.measure(image)) if uses_outlines(config) else None
-                scene, model = generate_scene(config, normalized.getvalue(), *image.size, measured)
+                if uses_outlines(config):
+                    # VectorLab traces and fits the geometry; the model only names the parts.
+                    measured = outlines.measure(image)
+                    plan, model = label_parts(config, normalized.getvalue(), *image.size,
+                                              outlines.describe(measured))
+                    try:
+                        scene, notes = outlines.assemble(measured, plan, plan.get("title"))
+                    except ValueError as error:
+                        raise ProviderError(f"The agent's part names could not be used: {error}") from error
+                else:
+                    scene, model = generate_scene(config, normalized.getvalue(), *image.size)
                 svg = render_scene(scene)
-                notes = clean_background(scene, image)
+                notes = notes + clean_background(scene, image)
                 if notes:
                     svg = render_scene(scene)
         except ProviderError as error:
