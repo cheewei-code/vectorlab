@@ -38,7 +38,10 @@ def main():
     started = time.perf_counter()
     measured = outlines.measure(image)
     traced = time.perf_counter()
-    plan, model = label_parts(config, normalized.getvalue(), *image.size, outlines.describe(measured))
+    marked = BytesIO()
+    outlines.mark_image(image, measured).save(marked, 'PNG')
+    plan, model = label_parts(config, normalized.getvalue(), marked.getvalue(), *image.size,
+                              outlines.label_listing(measured))
     labelled = time.perf_counter()
     scene, notes = outlines.assemble(measured, plan, plan.get('title'))
     svg = render_scene(scene)

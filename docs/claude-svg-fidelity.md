@@ -86,9 +86,10 @@ The work is now split by strength (`outlines.py`, `"outlines": true`):
 2. It fits each region: a circle, ellipse, or rounded rectangle when one fits
    within 0.75 px, otherwise smooth cubic Bezier curves within 0.5 px
    (Schneider's algorithm).
-3. Claude gets the image and a short list of regions (id, colour, bounding
-   box, coarse polygon) and replies only with names:
-   `{"id": "left-hand", "outlines": ["o12"]}`.
+3. Claude gets the image and a short list of regions and replies only with
+   names: `{"id": "left-hand", "outlines": ["o12"]}`. (Later, the list of
+   polygons was replaced by region ids drawn on a copy of the image; see
+   step 8.)
 4. VectorLab assembles the scene: one group per part, exact colours, regions
    painted over the holes others fill so there are no seams, and a paint order
    derived from containment rather than from the reply.
@@ -110,6 +111,34 @@ weaker models.
   A colour that is a blend of two others and only forms 1–2 px strips is now
   folded back into its neighbours; solid areas of such a colour are kept.
 
+### 8. The same result with a local model (Qwen)
+
+Turning on outlines for Qwen 3.8 27B on Ollama gave the same geometry as
+Claude at once (100% edge match, 100% fine edges), because VectorLab draws it.
+Two things made it slow, about two minutes per image:
+
+- **Thinking.** Qwen spent about 4,000 tokens reasoning before answering. With
+  `"reasoning_effort": "none"` the answer took seconds; `"low"` made no
+  difference on Ollama.
+- **The prompt.** Polygon coordinates cost about 9,000 of the 12,000 prompt
+  tokens, because numbers split into many tokens, and Qwen spent 35 seconds
+  just reading them. Shrinking the image did not help.
+
+The fix was set-of-mark prompting: VectorLab draws each region's id on a copy
+of the image, labels connected line work in several places, and sends only a
+short list of ids, colours, and boxes. The prompt fell to 3,400 tokens.
+
+| Model | Time per image | Edge / fine / pixel |
+|---|---|---|
+| Qwen 3.8 27B, local, thinking off | 19 s | 100 / 100 / 98.4 |
+| Claude Opus 5.5 | 12 s | 100 / 100 / 98.4 |
+| Codex | 14 s | 100 / 100 / 98.4 |
+
+Rendering each part in its own colour showed that all three group regions
+sensibly. Without thinking, Qwen's names are a little looser: once it called
+the shared ink lines `browser-window-frame` instead of `line-art`. The
+geometry is identical, so this only affects names.
+
 ## Lessons
 
 - Measure, then look. Every fix after the first came from zooming into renders
@@ -118,8 +147,11 @@ weaker models.
   scene well; numerical geometry belongs in code.
 - Compare against a strong baseline (Codex, Standard Trace) and a control
   (the mirrored image) before concluding anything about a model.
-- Keep the working path stable. Codex was never changed, and its prompt is
-  checked byte for byte.
+- Keep the working path stable while experimenting: Codex's original
+  model-drawn prompt stayed byte for byte the same, and remains available with
+  `"outlines": false`.
+- For local models, count tokens. Numbers in prompts are expensive; pictures
+  with labels are cheap.
 
 ## Known limits
 

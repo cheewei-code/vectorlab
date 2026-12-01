@@ -135,8 +135,10 @@ class Handler(BaseHTTPRequestHandler):
                 if uses_outlines(config):
                     # VectorLab traces and fits the geometry; the model only names the parts.
                     measured = outlines.measure(image)
-                    plan, model = label_parts(config, normalized.getvalue(), *image.size,
-                                              outlines.describe(measured))
+                    marked = BytesIO()
+                    outlines.mark_image(image, measured).save(marked, "PNG")
+                    plan, model = label_parts(config, normalized.getvalue(), marked.getvalue(), *image.size,
+                                              outlines.label_listing(measured))
                     try:
                         scene, notes = outlines.assemble(measured, plan, plan.get("title"))
                     except ValueError as error:

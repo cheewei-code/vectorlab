@@ -18,6 +18,9 @@ REPLY_LIMIT = 2_000_000
 TIMEOUT = 240        # Seconds for one generation or refinement call.
 REVIEW_TIMEOUT = 180 # Upper limit for one self-review call; the browser passes less near its budget.
 MAX_REVIEW_ROUNDS = 2
+# Sent as "reasoning_effort" to OpenAI-compatible servers. On Ollama, "none"
+# turns off the thinking phase of reasoning models such as Qwen.
+REASONING_EFFORTS = ("none", "low", "medium", "high")
 
 
 class ProviderError(Exception):
@@ -54,6 +57,10 @@ def validate_connections(connections):
                              "on an anthropic or command connection")
         if "outlines" in config and not isinstance(config["outlines"], bool):
             raise ValueError(f"{identifier}: outlines must be true or false")
+        if "reasoning_effort" in config and (config["type"] != "openai-compatible"
+                                             or config["reasoning_effort"] not in REASONING_EFFORTS):
+            raise ValueError(f"{identifier}: reasoning_effort must be one of {', '.join(REASONING_EFFORTS)}, "
+                             "on an openai-compatible connection")
         if config["type"] == "codex":
             if "model" in config and (not isinstance(config["model"], str) or not config["model"]):
                 raise ValueError(f"{identifier}: model must be a nonempty string")
@@ -171,11 +178,15 @@ def label_prompt(width, height, measured):
     return f"""Name the parts of this illustration so VectorLab can build an editable SVG
 from it. Return only JSON.
 
-VectorLab has already traced the image ({width} x {height} pixels). Every flat
-colour region is listed below with an id, its colour, its bounding box, and a
-coarse polygon in source pixels. VectorLab draws the exact, smooth geometry
-itself, so you do not draw anything: only say which object each region
-belongs to.
+VectorLab has already traced the image ({width} x {height} pixels) into flat
+colour regions and draws their exact, smooth geometry itself, so you do not
+draw anything: only say which object each region belongs to.
+
+Image 1 is the illustration. Image 2 is the same illustration with each
+region's id (o1, o2, ...) drawn in magenta inside that region. A region that
+runs through several objects has its id drawn in several places. The magenta
+labels are annotations added by VectorLab, not part of the artwork. The list
+below gives each region's colour, bounding box in source pixels, and area.
 
 REPLY FORMAT
 {{"title": "short description of the image",
@@ -189,8 +200,8 @@ RULES
   face, left-hand, tablet-screen, or left-eye. Group small pieces of one object,
   such as the dots of a toolbar or the stripes of a sleeve, into one part.
 - Lines that touch are traced as one region, so one region can span several
-  objects. Give it the part it mostly belongs to, or a name for the whole, such
-  as "line-art".
+  objects. A region marked "connected lines of several objects" is that kind:
+  name it "line-art" rather than after one object.
 - Part ids start with a letter and use letters, digits, hyphens, and
   underscores. Make them descriptive and unique.
 - List parts back to front where you can. VectorLab adjusts the order where
@@ -419,6 +430,8 @@ def request_scene(config, prompt, images, width, height, task, timeout=TIMEOUT):
                     # prose or invalid JSON. Servers without it reply HTTP 400.
                     "response_format": {"type": "json_object"},
                 }
+                if "reasoning_effort" in config:
+                    payload["reasoning_effort"] = config["reasoning_effort"]
                 try:
                     reply = api_response(config["url"], headers, payload, timeout)
                 except JSONModeRejected:
@@ -501,9 +514,14 @@ def generate_scene(config, png, width, height):
     return request_scene(config, prompt, [(None, png)], width, height, "generate")
 
 
-def label_parts(config, png, width, height, measured):
-    """Ask the connection to name the traced regions; returns (plan, model)."""
-    return request_scene(config, label_prompt(width, height, measured), [(None, png)], width, height, "label")
+def label_parts(config, png, marked, width, height, listing):
+    """Ask the connection to name the traced regions; returns (plan, model).
+
+    `png` is the source image; `marked` is outlines.mark_image as PNG bytes;
+    `listing` is outlines.label_listing.
+    """
+    images = [("Image 1 - the illustration", png), ("Image 2 - region ids drawn by VectorLab", marked)]
+    return request_scene(config, label_prompt(width, height, listing), images, width, height, "label")
 
 
 def refine_scene(config, prompt, images, width, height):

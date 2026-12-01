@@ -11,7 +11,7 @@ import math
 
 import cv2
 import numpy as np
-from PIL import Image
+from PIL import Image, ImageDraw, ImageFont
 
 from vectorlab import primitive
 
@@ -22,6 +22,8 @@ BAND_CORE = 0.25        # A blend colour is an antialiasing band when erosion ke
 MIN_AREA = 20           # Regions and holes enclosing fewer source pixels are dropped as noise.
 POINT_BUDGET = 2500     # The polygons in the prompt are simplified until they fit this many points.
 TOLERANCES = (1.5, 2.0, 3.0, 4.0, 6.0)
+MARK_SIDE = 1024        # Longest side of the image with region ids drawn on it.
+MARK_COLOR = (200, 0, 110)
 UPSCALED_PIXELS = 16_000_000  # Tracing runs at up to 4x, within this many pixels.
 SPACING = 0.5           # Source pixels between resampled contour points.
 FIT_ERROR = 0.5         # Largest distance, in source pixels, between a fitted curve and the edge.
@@ -452,6 +454,94 @@ def measure(image):
         transparent=bool((rgba[:, :, 3] < 128).mean() >= 0.01), tolerance=tolerance)
     result["alpha"] = rgba[:, :, 3]
     return result
+
+
+def region_masks(measured):
+    """Yield (region, mask) for every region: its fill without its holes, in source pixels."""
+    width, height = measured["size"]
+    holes = {}
+    for outline in measured["outlines"]:
+        if outline["hole_of"]:
+            holes.setdefault(outline["hole_of"], []).append(outline)
+    for region in measured["outlines"]:
+        if region["hole_of"]:
+            continue
+        mask = np.zeros((height, width), np.uint8)
+        cv2.fillPoly(mask, [np.round(region["contour"]).astype(np.int32)], 1)
+        for hole in holes.get(region["id"], []):
+            cv2.fillPoly(mask, [np.round(hole["contour"]).astype(np.int32)], 0)
+        yield region, mask, len(holes.get(region["id"], []))
+
+
+def label_points(mask, spread):
+    """Points deep inside a region where its id can be drawn.
+
+    Usually one point. A region with many holes is connected line work running
+    through several objects, so its id is drawn at up to four places far apart,
+    showing that one id covers them all.
+    """
+    distance = cv2.distanceTransform(mask, cv2.DIST_L2, 3)
+    points = []
+    for _ in range(4 if spread else 1):
+        y, x = np.unravel_index(int(np.argmax(distance)), distance.shape)
+        if distance[y, x] < 2 or (points and distance[y, x] < 3):
+            break
+        points.append((int(x), int(y)))
+        radius = int(max(mask.shape) * 0.22)
+        cv2.circle(distance, (int(x), int(y)), radius, 0, -1)
+    return points
+
+
+def mark_image(image, measured):
+    """The illustration over white with each region's id drawn inside it, for the labelling prompt.
+
+    Listing polygons as numbers costs many tokens; a vision model reads ids
+    placed on the picture directly (set-of-mark prompting).
+    """
+    width, height = measured["size"]
+    scale = min(1.0, MARK_SIDE / max(width, height))
+    marked = Image.alpha_composite(Image.new("RGBA", image.size, "white"), image.convert("RGBA")).convert("RGB")
+    if scale < 1:
+        marked = marked.resize((round(width * scale), round(height * scale)), Image.LANCZOS)
+    draw = ImageDraw.Draw(marked)
+    font = ImageFont.load_default(size=max(12, round(15 * marked.width / MARK_SIDE)))
+    for region, mask, holes in region_masks(measured):
+        for x, y in label_points(mask, holes >= 3):
+            x, y = x * scale, y * scale
+            half = draw.textlength(region["id"], font=font) / 2
+            draw.rectangle((x - half - 3, y - 9, x + half + 3, y + 9), fill=(255, 255, 255), outline=MARK_COLOR)
+            draw.text((x - half, y - 8), region["id"], fill=MARK_COLOR, font=font)
+    return marked
+
+
+def label_listing(measured):
+    """Short text for the labelling prompt: each region's id, colour, box, size, and holes."""
+    regions = [outline for outline in measured["outlines"] if not outline["hole_of"]]
+    holes = {}
+    for outline in measured["outlines"]:
+        if outline["hole_of"]:
+            holes[outline["hole_of"]] = holes.get(outline["hole_of"], 0) + 1
+    if not regions:
+        return "No regions."
+    x0 = min(region["bbox"][0] for region in regions)
+    y0 = min(region["bbox"][1] for region in regions)
+    x1 = max(region["bbox"][2] for region in regions)
+    y1 = max(region["bbox"][3] for region in regions)
+    drawing = max(1, (x1 - x0) * (y1 - y0))
+    lines = ["Colours, by share of the opaque area: "
+             + ", ".join(f"{color['hex']} {color['share'] * 100:.0f}%" for color in measured["colors"]) + "."]
+    if measured["transparent"]:
+        lines.append("Pixels outside every region are transparent.")
+    for region in regions:
+        bx0, by0, bx1, by1 = region["bbox"]
+        notes = []
+        if holes.get(region["id"]):
+            notes.append(f"{holes[region['id']]} holes")
+        if (bx1 - bx0) * (by1 - by0) >= 0.4 * drawing and holes.get(region["id"], 0) >= 3:
+            notes.append("spans most of the drawing: connected lines of several objects")
+        lines.append(f"{region['id']} {region['color']} region, bbox {bx0},{by0} to {bx1},{by1}, "
+                     f"area {round(region['area'])}" + "".join(f"; {note}" for note in notes))
+    return "\n".join(lines)
 
 
 def describe(measured, box=None):

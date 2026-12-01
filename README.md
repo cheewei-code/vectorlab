@@ -286,9 +286,14 @@ A connection with `"outlines": true` therefore splits the work:
    keeps turning. Stretches at least 10 pixels long that stay within 0.6 pixels
    of a line and change direction by at most 3 degrees are written as exact
    straight lines, and curves leave them tangentially.
-3. The model receives the image and a list of the regions (id, colour,
-   bounding box, coarse polygon) and replies only with named parts, such as
-   `{"id": "left-hand", "outlines": ["o12"]}`.
+3. The model receives two images, the illustration and a copy with each
+   region's id drawn inside it in magenta, plus a short list of the regions
+   (id, colour, bounding box, area, holes). A region running through several
+   objects has its id drawn in several places and is flagged as connected
+   lines. The model replies only with named parts, such as
+   `{"id": "left-hand", "outlines": ["o12"]}`. Drawing the ids on the image
+   (set-of-mark prompting) replaced a list of polygons and cut the prompt from
+   about 12,000 to 3,400 tokens, which matters most for local models.
 4. VectorLab builds the scene: one group or shape per part, in the exact
    colours. Regions are painted larger first and drawn over the holes that
    other regions fill, so neighbours never leave hairline seams; holes that
@@ -386,7 +391,7 @@ a `label` and a `type`:
 | `command` | A trusted local bridge, such as the Claude Code bridge | `command` (argument list) | `model`, `refine`, `outlines`, `review` |
 | `anthropic` | The Claude API with an API key | `url`, `model`, `key_env` | `outlines` (default on), `review` (default 2) |
 | `codex` | The signed-in Codex CLI | | `model`, `outlines` (default on) |
-| `openai-compatible` | Ollama, LM Studio, OpenAI, and similar | `url`, `model` | `key_env`, `outlines` |
+| `openai-compatible` | Ollama, LM Studio, OpenAI, and similar | `url`, `model` | `key_env`, `outlines`, `reasoning_effort` |
 
 Options:
 
@@ -396,7 +401,10 @@ Options:
   selected areas and self-review. Built-in types always can.
 - `outlines`: VectorLab traces the image and fits the geometry, and the model
   only names the parts. See [Traced outlines](#traced-outlines-the-model-names-vectorlab-draws).
-  On by default for `anthropic`; never available for `codex`.
+  On by default for `anthropic` and `codex`; `false` turns it off.
+- `reasoning_effort`: `none`, `low`, `medium`, or `high`, sent to an
+  OpenAI-compatible server. On Ollama, `none` turns off the thinking phase of
+  reasoning models such as Qwen; `low` did not shorten it in our tests.
 - `review`: 0 to 2 self-review rounds after generating, for `anthropic` and
   `command` connections. A command also needs `"refine": true`.
 
@@ -413,9 +421,12 @@ The connections in the example:
   non-interactively with a read-only sandbox. By default it names traced regions
   and VectorLab builds the geometry, using the same pipeline as Claude. Set
   `"outlines": false` to have Codex draw the scene itself.
-- **Qwen (local)** uses Ollama with an image-capable model. The image stays on
-  the machine when the endpoint and model both run locally. Add
-  `"outlines": true` to try the traced-outline mode with it.
+- **Qwen (local)** uses Ollama with an image-capable model, with traced
+  outlines and thinking turned off. The image stays on the machine when the
+  endpoint and model both run locally. On Benchmark 01 and a mirrored copy it
+  produces the same geometry as Claude and Codex (100% edge match, 100% fine
+  edges) in about 20 seconds. With thinking on it took about two minutes; its
+  part names were a little tidier, but the geometry is the same either way.
 - **OpenAI API** and other hosted APIs send the image to that provider.
 
 #### Custom command bridges

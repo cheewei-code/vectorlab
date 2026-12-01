@@ -56,7 +56,10 @@ python3.12 -m venv .venv
 2. **Outline connections never write coordinates.** With `"outlines": true`
    (the default for `anthropic`), VectorLab traces the regions, the model
    answers the `label` task with `{"title", "parts": [{"id", "outlines"}]}`,
-   and `outlines.assemble` builds the geometry. Do not move geometry back into
+   and `outlines.assemble` builds the geometry. The label prompt sends the
+   source plus `outlines.mark_image` (region ids drawn on the picture) and the
+   short `outlines.label_listing`; keep polygons out of it, because numbers
+   cost many tokens and slow local models. Do not move geometry back into
    the model's reply: language models place coordinates loosely and cannot fit
    curves. See `docs/claude-svg-fidelity.md` for the evidence.
 3. **Geometry rules in `outlines.py`:** trace at up to 4x so antialiasing gives
@@ -86,7 +89,8 @@ python3.12 -m venv .venv
   alone.
 
 Benchmark 01 reference values: Standard Trace 100 / 98.9 / 94.0 (edge / fine /
-pixel); Claude and Codex with outlines 100 / 100 / 98.4; original model-drawn Codex
+pixel); Claude, Codex, and Qwen with outlines 100 / 100 / 98.4 (about 12 s, 14 s,
+and 19 s); original model-drawn Codex
 97.5–100 / 87–90 / 94–96.
 
 ## Verifying a change
