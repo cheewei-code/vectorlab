@@ -43,11 +43,25 @@ SOLID_RANGE = 3         # Largest channel spread within a 3x3 patch that still c
 SOLID_JOIN = 4          # Solid colours this close (per channel) are one colour: encoder noise, not design.
 MIN_PATCH = 100         # Solid pixels of one colour connected in a patch this large are design, not grain.
 COHERENT = 0.5          # Share of a colour's solid pixels that must lie in such patches.
+MIN_LINE_PIXELS = 12    # Fewest off-palette pixels that can be a line drawn inside a colour.
+LINE_SURROUND = 0.85    # Share of such a line's neighbours that must be one colour.
+MAX_LINE_WIDTH = 3.0    # Widest such a line can be on average (area / length), in source pixels.
 SOLID_SHARE = 0.5       # Below this share of solid opaque pixels the image is not flat; use the histogram palette.
 MIN_SOLID = 100         # Fewest solid source pixels that make a colour.
 MIN_SOLID_SHARE = 0.00002  # ...or this share of the opaque area, whichever is larger.
 MAX_SOLID_COLORS = 32
 UNDERLAP = 1.5          # Source pixels each region extends under the regions painted after it.
+
+# Tidy lines (geometry 2 with tidy on): near-straight edges become exact lines.
+TIDY_MIN_LINE = 12      # Shortest straight stretch tested, in source pixels.
+TIDY_LONG = 30          # Straight stretches this long are lines even between two curves.
+TIDY_RMS = 0.3          # Largest RMS distance from the line: tracing noise, not shape.
+TIDY_DEVIATION = 1.0    # Largest single distance from the line.
+TIDY_SAGITTA = 0.25     # Largest bow of a fitted parabola: a curve bows, noise does not.
+TIDY_PARALLEL = 1.5     # Lines of one region within this many degrees are made parallel.
+TIDY_AXIS = 1.0         # Directions within this many degrees of horizontal or vertical are snapped.
+TIDY_SNAP_DEVIATION = 1.25  # A snapped line must stay this close to its traced points.
+TIDY_JOIN = 3.0         # Lines whose ends are this close meet at their exact intersection.
 
 
 def hex_color(rgb):
@@ -217,6 +231,62 @@ def palette_v2(rgba, pixels, count, opaque):
     return colors, shares
 
 
+def interior_lines(rgba, colors):
+    """Geometry 2: thin lines drawn inside one colour, as [(colour, source mask)].
+
+    A crease drawn across a hand is a line a pixel wide, so it never forms a
+    solid patch and its antialiased pixels match no palette colour; without
+    this it folds into the hand and disappears. Such a line is a thin, long
+    group of off-palette pixels almost entirely surrounded by one colour.
+    Off-palette pixels along the edge between two colours are blends: they
+    touch both colours, so they fail the surround test.
+    """
+    rgb = rgba[:, :, :3].astype(np.float32)
+    opaque = rgba[:, :, 3] >= 250
+    distance = np.full(opaque.shape, np.inf, np.float32)
+    nearest = np.zeros(opaque.shape, np.int16)
+    for index, color in enumerate(colors):
+        gap = np.abs(rgb - color).max(-1)
+        closer = gap < distance
+        distance[closer], nearest[closer] = gap[closer], index
+    candidate = (opaque & (distance > SAME_COLOR)).astype(np.uint8)
+    found, components, stats, _ = cv2.connectedComponentsWithStats(candidate, connectivity=8)
+    ring_kernel = np.ones((3, 3), np.uint8)
+    lines = []
+    for number in range(1, found):
+        x, y, w, h, area = stats[number]
+        if area < MIN_LINE_PIXELS:
+            continue
+        x0, y0, x1, y1 = max(0, x - 2), max(0, y - 2), x + w + 2, y + h + 2
+        own = (components[y0:y1, x0:x1] == number).astype(np.uint8)
+        ring = (cv2.dilate(own, ring_kernel) > 0) & (own == 0)
+        around = np.where(opaque[y0:y1, x0:x1], nearest[y0:y1, x0:x1], -1)[ring]
+        values, counts = np.unique(around, return_counts=True)
+        surround = values[np.argmax(counts)]
+        if surround < 0 or counts.max() < LINE_SURROUND * counts.sum():
+            continue
+        (_, _), (side_a, side_b), _ = cv2.minAreaRect(np.argwhere(own)[:, ::-1].astype(np.float32))
+        if max(side_a, side_b) < MIN_LINE or area / max(side_a, side_b) > MAX_LINE_WIDTH:
+            continue
+        # Where the line runs into the edge of its colour it blends with the
+        # next colour; those pixels belong to that edge, not to the line.
+        other = (opaque[y0:y1, x0:x1] & (candidate[y0:y1, x0:x1] == 0)
+                 & (nearest[y0:y1, x0:x1] != surround)).astype(np.uint8)
+        keep = (own > 0) & (cv2.dilate(other, ring_kernel) == 0)
+        if keep.sum() < MIN_LINE_PIXELS:
+            continue
+        color = np.median(rgb[y0:y1, x0:x1][keep], axis=0)
+        mask = np.zeros(opaque.shape, bool)
+        mask[y0:y1, x0:x1] = keep
+        lines.append((color, mask, int(surround)))
+    # Lines drawn inside one colour in similar colours are one kind of line (creases of a hand).
+    for number, (color, mask, surround) in enumerate(lines):
+        alike = [other for other in lines if other[2] == surround and np.abs(other[0] - color).max() <= 2 * SAME_COLOR]
+        weights = np.array([other[1].sum() for other in alike], np.float64)
+        lines[number] = ((np.array([other[0] for other in alike]) * weights[:, None]).sum(0) / weights.sum(), mask, surround)
+    return [(color, mask) for color, mask, _ in lines]
+
+
 def nearest_color(pixels, colors):
     """Index of the nearest palette colour for each pixel, in chunks to bound memory."""
     result = np.empty(len(pixels), np.int64)
@@ -307,8 +377,14 @@ def merge_slivers(labels, colors, factor):
             if not small[number]:
                 ring = cv2.dilate(own.astype(np.uint8), ring_kernel).astype(bool) & ~own
                 around = labels[y0:y1, x0:x1][ring]
+                silhouette = bool((around < 0).any())
                 around = around[around >= 0]
                 values, counts = np.unique(around, return_counts=True)
+                if len(values) == 1 and silhouette:
+                    # The antialiased rim of a colour against transparency.
+                    if np.abs(color - colors[values[0]]).max() <= SAME_COLOR:
+                        merge[y0:y1, x0:x1] |= own
+                    continue
                 if len(values) < 2:
                     continue  # A line inside one colour: real line work.
                 first, second = values[np.argsort(-counts)[:2]]
@@ -609,6 +685,241 @@ def fit_closed(points):
     return " ".join(commands) + "Z"
 
 
+def line_fit(points):
+    """(centre, direction, rms, max deviation, sagitta) of the least-squares line through points.
+
+    The sagitta is how far a parabola fitted across the run bows away from
+    the line at its middle: noise averages out of it, a real curve does not.
+    Closed-form (2x2 eigenvector, 3x3 normal equations) because tidy_lines
+    calls it for many windows.
+    """
+    centre = points.mean(axis=0)
+    dx, dy = points[:, 0] - centre[0], points[:, 1] - centre[1]
+    angle = 0.5 * math.atan2(2 * float((dx * dy).mean()), float((dx * dx).mean() - (dy * dy).mean()))
+    direction = np.array([math.cos(angle), math.sin(angle)])
+    along = dx * direction[0] + dy * direction[1]
+    across = dy * direction[0] - dx * direction[1]
+    rms = math.sqrt(float((across * across).mean()))
+    deviation = float(np.abs(across).max())
+    sagitta = 0.0
+    if len(points) >= 5:
+        u = along / max(float(np.abs(along).max()), 1e-6)
+        u2 = u * u
+        moments = np.array([[len(u), u.sum(), u2.sum()], [u.sum(), u2.sum(), (u2 * u).sum()],
+                            [u2.sum(), (u2 * u).sum(), (u2 * u2).sum()]])
+        try:
+            sagitta = abs(float(np.linalg.solve(moments, [across.sum(), (across * u).sum(), (across * u2).sum()])[2]))
+        except np.linalg.LinAlgError:
+            sagitta = 0.0
+    return centre, direction, rms, deviation, sagitta
+
+
+def is_line(points):
+    """Whether a run is a straight edge with tracing noise, not a gentle curve."""
+    _, _, rms, deviation, sagitta = line_fit(points)
+    return rms <= TIDY_RMS and deviation <= TIDY_DEVIATION and sagitta <= TIDY_SAGITTA
+
+
+def window_lines(points, size):
+    """is_line for every window points[s:s + size] at once (vectorised; same tests as line_fit)."""
+    count = len(points) - size + 1
+    if count <= 0:
+        return np.zeros(0, bool)
+    windows = np.lib.stride_tricks.sliding_window_view(points, size, axis=0).transpose(0, 2, 1)
+    offset = windows - windows.mean(axis=1, keepdims=True)
+    dx, dy = offset[:, :, 0], offset[:, :, 1]
+    angle = 0.5 * np.arctan2(2 * (dx * dy).mean(1), (dx * dx).mean(1) - (dy * dy).mean(1))
+    cos, sin = np.cos(angle)[:, None], np.sin(angle)[:, None]
+    along, across = dx * cos + dy * sin, dy * cos - dx * sin
+    rms = np.sqrt((across * across).mean(1))
+    deviation = np.abs(across).max(1)
+    u = along / np.maximum(np.abs(along).max(1, keepdims=True), 1e-6)
+    u2 = u * u
+    moments = np.stack([np.stack([np.full(count, float(size)), u.sum(1), u2.sum(1)], -1),
+                        np.stack([u.sum(1), u2.sum(1), (u2 * u).sum(1)], -1),
+                        np.stack([u2.sum(1), (u2 * u).sum(1), (u2 * u2).sum(1)], -1)], 1)
+    target = np.stack([across.sum(1), (across * u).sum(1), (across * u2).sum(1)], -1)[:, :, None]
+    with np.errstate(all="ignore"):
+        sagitta = np.abs(np.linalg.solve(moments + np.eye(3) * 1e-9, target)[:, 2, 0])
+    return (rms <= TIDY_RMS) & (deviation <= TIDY_DEVIATION) & (sagitta <= TIDY_SAGITTA)
+
+
+def tidy_lines(points, found):
+    """Straight edges of a closed contour: [{"start", "end", "centre", "direction"}], indices into points.
+
+    Greedy: a line starts where TIDY_MIN_LINE pixels are straight and grows
+    while the run stays straight. A line is kept when it is TIDY_LONG pixels
+    or more, or when it ends at a corner; shorter straight pieces between two
+    curves are usually chords of a gentle arc, which must stay a curve.
+    """
+    count = len(points)
+    minimum, long = int(TIDY_MIN_LINE / SPACING), int(TIDY_LONG / SPACING)
+    near = int(2 / SPACING)
+    if count < minimum + 2:
+        return []
+
+    def at_corner(index):
+        return any(min(abs(index - corner), count - abs(index - corner)) <= near for corner in found)
+
+    straight = window_lines(points, minimum + 1)
+    lines = []
+    start = 0
+    while start + minimum < count:
+        if not straight[start]:
+            start += 1
+            continue
+        good, step = start + minimum, minimum
+        while good + step < count and is_line(points[start:good + step + 1]):
+            good, step = good + step, step * 2
+        bad = min(good + step, count)
+        while bad - good > 1:
+            middle = (good + bad) // 2
+            if is_line(points[start:middle + 1]):
+                good = middle
+            else:
+                bad = middle
+        if good - start >= long or at_corner(start) or at_corner(good):
+            centre, direction, *_ = line_fit(points[start:good + 1])
+            lines.append({"start": start, "end": good, "centre": centre, "direction": direction})
+            start = good + 1
+        else:
+            # Too short and between curves; a later start would end in the same place.
+            start += max(1, (good - start) // 2)
+    return lines
+
+
+def snap_lines(lines, points):
+    """Make near-horizontal and near-vertical lines exact, and near-parallel lines parallel.
+
+    A snapped direction is kept only while the line still lies within
+    TIDY_DEVIATION of its traced points, so snapping never moves a visible edge
+    further than the tracing noise.
+    """
+    def angle(direction):
+        return math.degrees(math.atan2(direction[1], direction[0])) % 180
+
+    def fits(line, direction):
+        run = points[line["start"]:line["end"] + 1]
+        normal = np.array([-direction[1], direction[0]])
+        with np.errstate(all="ignore"):
+            centre = run.mean(axis=0)
+            return np.abs((run - centre) @ normal).max() <= TIDY_SNAP_DEVIATION, centre
+
+    def apply(line, degrees):
+        direction = np.array([math.cos(math.radians(degrees)), math.sin(math.radians(degrees))])
+        if line["direction"] @ direction < 0:
+            direction = -direction
+        ok, centre = fits(line, direction)
+        if ok:
+            line["direction"], line["centre"] = direction, centre
+        return ok
+
+    lengths = [line["end"] - line["start"] for line in lines]
+    # Parallel groups first: length-weighted mean direction of lines within TIDY_PARALLEL degrees.
+    order = sorted(range(len(lines)), key=lambda index: -lengths[index])
+    grouped = set()
+    for first in order:
+        if first in grouped:
+            continue
+        base = angle(lines[first]["direction"])
+        members = [index for index in order if index not in grouped
+                   and min(abs(angle(lines[index]["direction"]) - base),
+                           180 - abs(angle(lines[index]["direction"]) - base)) <= TIDY_PARALLEL]
+        grouped.update(members)
+        unwrapped = [base + ((angle(lines[index]["direction"]) - base + 90) % 180 - 90) for index in members]
+        mean = sum(value * lengths[index] for value, index in zip(unwrapped, members)) / max(
+            sum(lengths[index] for index in members), 1)
+        for axis in (0, 90, 180):
+            if abs(mean - axis) <= TIDY_AXIS:
+                mean = axis
+        for index in members:
+            if len(members) > 1 or mean in (0, 90, 180):
+                apply(lines[index], mean)
+
+
+def fit_closed_tidy(points):
+    """Like fit_closed, but straight edges become exact lines and meet at exact corners.
+
+    Tracing noise of a fraction of a pixel makes a straight edge wobble when
+    a curve fitter follows it within FIT_ERROR. Here straight stretches are
+    found with a noise-aware test (line_fit), snapped (snap_lines), joined at
+    their intersection where they meet at a corner, and only the parts between
+    lines are fitted as curves.
+    """
+    raw = resample(points, SPACING)
+    if len(raw) < 16:
+        return fit_closed(points)
+    # Start the loop at its sharpest turn, so no straight edge wraps around the start.
+    shift = int(np.argmax(turning(smooth(raw, 0.5 / SPACING, True), max(2, int(2 / SPACING)))))
+    raw = np.roll(raw, -shift, axis=0)
+    count = len(raw)
+    found = corners(smooth(raw, 0.5 / SPACING, True))
+    lines = tidy_lines(raw, found)
+    if not lines:
+        return fit_closed(points)
+    snap_lines(lines, raw)
+
+    def project(line, point):
+        return line["centre"] + ((point - line["centre"]) @ line["direction"]) * line["direction"]
+
+    for line in lines:
+        line["a"], line["b"] = project(line, raw[line["start"]]), project(line, raw[line["end"]])
+    join = int(TIDY_JOIN / SPACING)
+    for number, line in enumerate(lines):
+        following = lines[(number + 1) % len(lines)]
+        gap = (following["start"] - line["end"]) % count
+        if gap > join or line is following:
+            continue
+        d1, d2 = line["direction"], following["direction"]
+        cross = d1[0] * d2[1] - d1[1] * d2[0]
+        if abs(cross) < math.sin(math.radians(8)):
+            continue
+        delta = following["centre"] - line["centre"]
+        corner = line["centre"] + d1 * ((delta[0] * d2[1] - delta[1] * d2[0]) / cross)
+        if np.linalg.norm(corner - line["b"]) <= TIDY_JOIN and np.linalg.norm(corner - following["a"]) <= TIDY_JOIN:
+            line["b"] = following["a"] = corner
+
+    smoothed = smooth(raw, SMOOTHING / SPACING, True)
+    step = max(2, int(2 / SPACING))
+    commands = [f"M{fmt(lines[0]['a'][0])} {fmt(lines[0]['a'][1])}"]
+
+    def emit_curve(control):
+        chord = control[3] - control[0]
+        length = np.linalg.norm(chord)
+        normal = np.array([-chord[1], chord[0]]) / max(length, 1e-9)
+        if length > 0 and max(abs((control[1] - control[0]) @ normal), abs((control[2] - control[0]) @ normal)) < 0.25:
+            commands.append(f"L{fmt(control[3][0])} {fmt(control[3][1])}")
+        else:
+            commands.append("C" + " ".join(f"{fmt(x)} {fmt(y)}" for x, y in control[1:]))
+
+    for number, line in enumerate(lines):
+        commands.append(f"L{fmt(line['b'][0])} {fmt(line['b'][1])}")
+        following = lines[(number + 1) % len(lines)]
+        if np.allclose(line["b"], following["a"]):
+            continue
+        indices = np.arange(line["end"], following["start"] + (count if following["start"] <= line["end"] else 0) + 1) % count
+        if len(indices) < 4:
+            commands.append(f"L{fmt(following['a'][0])} {fmt(following['a'][1])}")
+            continue
+        # The curve between two lines, split at any sharp corner inside it.
+        inner = [position for position, index in enumerate(indices[1:-1], 1) if index in found]
+        cuts = [0, *inner, len(indices) - 1]
+        for piece, (begin, finish) in enumerate(zip(cuts, cuts[1:])):
+            run = smoothed[indices[begin:finish + 1]].copy()
+            if piece == 0:
+                run[0] = line["b"]
+            if piece == len(cuts) - 2:
+                run[-1] = following["a"]
+            if len(run) < 4:
+                commands.append(f"L{fmt(run[-1][0])} {fmt(run[-1][1])}")
+                continue
+            start = line["direction"] if piece == 0 else unit(run[min(step, len(run) - 1)] - run[0])
+            end = -following["direction"] if piece == len(cuts) - 2 else unit(run[max(len(run) - 1 - step, 0)] - run[-1])
+            for control in fit_run(run, start, end):
+                emit_curve(control)
+    return " ".join(commands[:-1] if commands[-1] == commands[0].replace("M", "L") else commands) + "Z"
+
+
 def shape_of(contour):
     """A circle, ellipse, or rounded rectangle when one fits the contour, else None."""
     with np.errstate(all="ignore"):  # NumPy on macOS can warn spuriously inside matmul.
@@ -639,12 +950,14 @@ def shape_of(contour):
 
 # ---------- Measurement ----------
 
-def measure(image, geometry=1):
+def measure(image, geometry=1, tidy=False):
     """Trace the colour regions of an RGBA image.
 
     `geometry` 2 uses the solid-colour palette and makes `assemble` extend
     each region under the regions painted after it, so neighbours never leave
     a seam. Geometry 1 is the original engine, kept for other connections.
+    `tidy` (geometry 2 only) makes `assemble` write near-straight edges as
+    exact lines (fit_closed_tidy).
 
     Returns {"colors", "outlines", "transparent", "tolerance", "size",
     "residual", "flat", "alpha"}; "flat" is False for shading, gradients, and
@@ -657,7 +970,7 @@ def measure(image, geometry=1):
     opaque = rgba[:, :, 3] >= 128
     count = int(opaque.sum())
     result = {"colors": [], "outlines": [], "transparent": True, "tolerance": TOLERANCES[0],
-              "size": (width, height), "residual": 0.0, "flat": True, "geometry": geometry}
+              "size": (width, height), "residual": 0.0, "flat": True, "geometry": geometry, "tidy": tidy}
     if not count:
         return result
     pixels = rgba[:, :, :3][opaque].astype(np.float32)
@@ -665,9 +978,26 @@ def measure(image, geometry=1):
         colors, shares = palette_v2(rgba, pixels, count, opaque)
     else:
         colors, shares = palette(pixels, count, opaque)
+    lines = []
+    if geometry >= 2:
+        # Lines inside one colour get colours of their own, shared when alike.
+        for color, mask in interior_lines(rgba, colors):
+            if len(colors) > len(shares) and np.abs(colors[len(shares):] - color).max(1).min() <= SAME_COLOR:
+                index = len(shares) + int(np.abs(colors[len(shares):] - color).max(1).argmin())
+            else:
+                colors, index = np.vstack([colors, color[None, :]]), len(colors)
+            lines.append((index, mask))
+        if lines:
+            extra = np.array([sum(int(mask.sum()) for index, mask in lines if index == number) / count
+                              for number in range(len(shares), len(colors))])
+            shares = np.concatenate([shares, extra])
     residual = off_palette(pixels, colors, opaque)
     labels, factor = upscaled_labels(rgba, colors)
     if geometry >= 2:
+        for index, mask in lines:
+            upscaled = cv2.resize(mask.astype(np.uint8), (width * factor, height * factor),
+                                  interpolation=cv2.INTER_NEAREST) > 0
+            labels[upscaled & (labels >= 0)] = index
         labels = merge_slivers(labels, colors, factor)
     order = np.argsort(-shares)
 
@@ -679,7 +1009,7 @@ def measure(image, geometry=1):
             # Upscaled pixel centres back to source pixels.
             points = (contour.reshape(-1, 2).astype(np.float64) + 0.5) / factor
             if geometry >= 2:
-                points = to_border(points, width, height, factor)
+                points = to_border(outset(points, 0.5 / factor, hierarchy[0][position][3] >= 0), width, height, factor)
             area = cv2.contourArea(points.astype(np.float32))
             if area < MIN_AREA:
                 continue
@@ -708,6 +1038,27 @@ def measure(image, geometry=1):
     result["alpha"] = rgba[:, :, 3]
     result["factor"] = factor
     return result
+
+
+def outset(points, distance, hole):
+    """Geometry 2: move a traced contour `distance` outward, from pixel centres to pixel edges.
+
+    findContours runs through the centres of a region's outermost traced
+    pixels, so every region came out half a traced pixel too small: thin
+    lines lost a whole traced pixel of width. A hole contour runs on the
+    region's pixels around the hole, so it moves into the hole instead.
+    """
+    if len(points) < 3:
+        return points
+    area = 0.5 * float((points[:, 0] * np.roll(points[:, 1], -1) - np.roll(points[:, 0], -1) * points[:, 1]).sum())
+    tangent = np.roll(points, -1, axis=0) - np.roll(points, 1, axis=0)
+    length = np.linalg.norm(tangent, axis=1, keepdims=True)
+    normal = np.column_stack([tangent[:, 1], -tangent[:, 0]]) / np.maximum(length, 1e-9)
+    # With y pointing down, (ty, -tx) points out of a contour of positive area.
+    sign = 1.0 if area > 0 else -1.0
+    if hole:
+        sign = -sign
+    return points + sign * distance * normal
 
 
 def to_border(points, width, height, factor):
@@ -930,6 +1281,7 @@ def assemble(measured, plan, title=None, automatic=False):
             holes.setdefault(outline["hole_of"], []).append(outline)
     regions = [outline for outline in measured["outlines"] if not outline["hole_of"]]
 
+    fit = fit_closed_tidy if measured.get("geometry", 1) >= 2 and measured.get("tidy") else fit_closed
     nodes = {}
     covered = {}  # region id -> holes painted over by later regions
     transparent_holes = {}  # region id -> holes that show the transparent background
@@ -945,7 +1297,7 @@ def assemble(measured, plan, title=None, automatic=False):
             if rotate:
                 node["rotate"] = rotate
         else:
-            data = " ".join([fit_closed(region["contour"]), *(fit_closed(hole["contour"]) for hole in kept)])
+            data = " ".join([fit(region["contour"]), *(fit(hole["contour"]) for hole in kept)])
             if kept:
                 style["fill-rule"] = "evenodd"
             node = {"style": style, "geometry": {"type": "path", "d": data}}
@@ -1012,7 +1364,7 @@ def assemble(measured, plan, title=None, automatic=False):
     if measured.get("geometry", 1) >= 2:
         order = [key for _, members in sequence for key in members]
         for key, contour in underlaps(measured, order, outlines, transparent_holes).items():
-            data = " ".join([fit_closed(contour), *(fit_closed(hole["contour"]) for hole in transparent_holes[key])])
+            data = " ".join([fit(contour), *(fit(hole["contour"]) for hole in transparent_holes[key])])
             style = dict(nodes[key]["style"])
             if transparent_holes[key]:
                 style["fill-rule"] = "evenodd"
@@ -1060,25 +1412,26 @@ def underlaps(measured, order, outlines, transparent_holes):
     disk = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * reach + 1, 2 * reach + 1))
     inner = np.ones((3, 3), np.uint8)
 
-    def upscaled(contour):
-        return np.round(contour * factor - 0.5).astype(np.int32).reshape(-1, 1, 2)
+    def upscaled(contour, origin=(0, 0)):
+        """Upscaled pixel coordinates with 4 fractional bits, so pixels whose centres lie inside are filled."""
+        return np.round((contour * factor - 0.5 - np.array(origin)) * 16).astype(np.int32).reshape(-1, 1, 2)
 
     # Which region is painted on top at each upscaled pixel (-1 where nothing or a transparent hole).
     top = np.full((height * factor, width * factor), -1, np.int16)
     for position, key in enumerate(order):
-        cv2.fillPoly(top, [upscaled(outlines[key]["contour"])], position)
+        cv2.fillPoly(top, [upscaled(outlines[key]["contour"])], position, shift=4)
         for hole in transparent_holes[key]:
-            cv2.fillPoly(top, [upscaled(hole["contour"])], -1)
+            cv2.fillPoly(top, [upscaled(hole["contour"])], -1, shift=4)
 
     changed = {}
     for position, key in enumerate(order):
-        points = upscaled(outlines[key]["contour"])
-        x0, y0 = points.reshape(-1, 2).min(0) - reach - 2
-        x1, y1 = points.reshape(-1, 2).max(0) + reach + 3
+        corners_ = outlines[key]["contour"] * factor - 0.5
+        x0, y0 = np.floor(corners_.min(0)).astype(int) - reach - 2
+        x1, y1 = np.ceil(corners_.max(0)).astype(int) + reach + 3
         x0, y0 = max(0, x0), max(0, y0)
         x1, y1 = min(top.shape[1], x1), min(top.shape[0], y1)
         own = np.zeros((y1 - y0, x1 - x0), np.uint8)
-        cv2.fillPoly(own, [points - np.array([x0, y0], np.int32)], 1)
+        cv2.fillPoly(own, [upscaled(outlines[key]["contour"], (x0, y0))], 1, shift=4)
         later = (top[y0:y1, x0:x1] > position).astype(np.uint8)
         # Stay one step back from the far side of a thin upper region, so the
         # fitted curve cannot show beyond it.
@@ -1088,7 +1441,8 @@ def underlaps(measured, order, outlines, transparent_holes):
             continue
         contours, _ = cv2.findContours(own | grow, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
         contour = max(contours, key=cv2.contourArea).reshape(-1, 2).astype(np.float64)
-        changed[key] = (contour + np.array([x0, y0]) + 0.5) / factor
+        changed[key] = to_border(outset((contour + np.array([x0, y0]) + 0.5) / factor, 0.5 / factor, False),
+                                 width, height, factor)
     return changed
 
 

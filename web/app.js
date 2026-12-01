@@ -440,6 +440,7 @@ function describeConnection() {
   // The server describes each option, since only it knows a connection's settings.
   el("connection-note").textContent = mode.description || (mode.detail === AI
     ? "Sends your image to this connection to create an editable scene." : "Runs on this device.");
+  el("tidy-option").hidden = !mode.tidy;
 }
 
 async function generate() {
@@ -454,7 +455,8 @@ async function generate() {
   status(selected.review ? `Generating with ${selected.label} (then reviewing up to ${selected.review}×)…`
     : `Generating with ${selected.label}…`);
   try {
-    const response = await fetch(`/api/generate?connection=${encodeURIComponent(selected.id)}`, {
+    const tidy = selected.tidy ? `&tidy=${el("tidy").checked ? 1 : 0}` : "";
+    const response = await fetch(`/api/generate?connection=${encodeURIComponent(selected.id)}${tidy}`, {
       method: "POST", body: imageFile,
     });
     const result = await response.json().catch(() => ({}));

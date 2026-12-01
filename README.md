@@ -407,11 +407,17 @@ Options:
   On by default for `anthropic` and `codex`; `false` turns it off.
 - `geometry`: the outline engine version, `1` (default) or `2`. Version 2
   keeps every solid colour of the source, including small details and greys a
-  few levels apart, gives antialiasing slivers to the colours around them, and
-  extends each region 1.5 px under the regions painted on top of it, so no
-  hairline seams show between neighbouring colours. It is on for the Claude
-  connections in the example while it is proven there; Precise Trace and the
-  other connections stay on version 1.
+  few levels apart, and thin lines drawn inside one colour (the creases of a
+  hand); gives antialiasing slivers to the colours around them; traces shapes
+  to pixel edges rather than pixel centres; and extends each region 1.5 px
+  under the regions painted on top of it, so no hairline seams show between
+  neighbouring colours. With version 2 the page shows **Straighten
+  near-straight lines** (on by default): edges that are straight apart from
+  tracing noise become exact lines that meet at exact corners, lines within a
+  degree of horizontal or vertical are snapped, and nearly parallel lines of
+  one shape are made parallel. Curves that really bend are left as curves. It
+  is on for the Claude connections in the example while it is proven there;
+  Precise Trace and the other connections stay on version 1.
 - `reasoning_effort`: `none`, `low`, `medium`, or `high`, sent to an
   OpenAI-compatible server. On Ollama, `none` turns off the thinking phase of
   reasoning models such as Qwen; `low` did not shorten it in our tests.

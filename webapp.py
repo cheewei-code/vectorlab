@@ -72,11 +72,13 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/connections":
             self.send_json(200, [
                 {"id": "trace", "label": "Standard Trace", "detail": "Local tracing", "refine": False, "review": 0,
-                 "description": TRACE_DESCRIPTION},
+                 "tidy": False, "description": TRACE_DESCRIPTION},
                 {"id": "precise", "label": "Precise Trace", "detail": "Local curve and shape fitting",
-                 "refine": False, "review": 0, "description": PRECISE_DESCRIPTION},
+                 "refine": False, "review": 0, "tidy": False, "description": PRECISE_DESCRIPTION},
                 *({"id": identifier, "label": config["label"], "detail": "AI reconstruction",
                    "refine": supports_refine(config), "review": review_rounds(config),
+                   # Straightening is part of outline geometry 2, so only those connections offer it.
+                   "tidy": uses_outlines(config) and geometry_version(config) >= 2,
                    "description": describe_connection(config)}
                   for identifier, config in self.server.connections.items()),
             ])
@@ -106,7 +108,10 @@ class Handler(BaseHTTPRequestHandler):
         # Read the upload before any other rejection so the client receives the
         # error instead of a reset connection.
         data = self.rfile.read(length)
-        connection = parse_qs(target.query).get("connection", [""])[0]
+        query = parse_qs(target.query)
+        connection = query.get("connection", [""])[0]
+        # Straightening near-straight lines is on unless the page turns it off.
+        tidy = query.get("tidy", ["1"])[0] != "0"
         config = self.server.connections.get(connection)
         if connection not in LOCAL and config is None:
             self.send_json(400, {"error": "Choose a configured connection."})
@@ -115,11 +120,11 @@ class Handler(BaseHTTPRequestHandler):
             self.send_json(429, {"error": "VectorLab is busy. Try again shortly."})
             return
         try:
-            self.generate(connection, config, data)
+            self.generate(connection, config, data, tidy)
         finally:
             self.server.slots.release()
 
-    def generate(self, connection, config, data):
+    def generate(self, connection, config, data, tidy=True):
         try:
             image = open_image(data)
         except ImageTooLarge as error:
@@ -150,7 +155,7 @@ class Handler(BaseHTTPRequestHandler):
                 image.save(normalized, "PNG")
                 if uses_outlines(config):
                     # VectorLab traces and fits the geometry; the model only names the parts.
-                    measured = outlines.measure(image, geometry_version(config))
+                    measured = outlines.measure(image, geometry_version(config), tidy=tidy)
                     marked = BytesIO()
                     outlines.mark_image(image, measured).save(marked, "PNG")
                     plan, model = label_parts(config, normalized.getvalue(), marked.getvalue(), *image.size,

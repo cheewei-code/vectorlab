@@ -82,8 +82,19 @@ Read [docs/ai-in-the-loop.md](docs/ai-in-the-loop.md) before adding any AI featu
    colour instead of being dropped as noise (dropping them left seams); and
    `assemble` re-traces each region 1.5 px under the regions painted after
    it (`underlaps`), so neighbours overlap and no seam shows, while every
-   visible edge stays the upper region's exact edge. Version 1 output must
-   stay byte-for-byte unchanged.
+   visible edge stays the upper region's exact edge. Contours are moved half
+   a traced pixel outward (`outset`), from pixel centres to pixel edges.
+   Thin off-palette lines almost entirely inside one colour get a colour of
+   their own (`interior_lines`, the creases of a hand). With `tidy` (the
+   page's "Straighten near-straight lines", on by default, `tidy=0` turns it
+   off) `fit_closed_tidy` writes straight stretches as exact lines: a
+   stretch is a line when its RMS distance is 0.3 px or less, no point is
+   over 1 px off, and a fitted parabola bows 0.25 px or less (noise averages
+   out, a real curve does not), and it is 30 px or longer or ends at a
+   corner, so gentle arcs are not chorded. Lines snap to horizontal and
+   vertical within 1 degree and to each other within 1.5 degrees, only while
+   they stay within 1.25 px of the trace, and meet at exact intersections.
+   Version 1 output must stay byte-for-byte unchanged.
 4. **Paint order comes from containment, not from the model.** Regions are
    drawn over the holes other regions fill (no hairline seams); holes that
    show transparency stay holes.
