@@ -18,6 +18,7 @@ from vectorlab import primitive
 MAX_COLORS = 6
 SAME_COLOR = 24         # Largest channel difference between shades treated as one colour.
 MIN_SHARE = 0.005       # Colours covering less of the opaque area are merged into the nearest one.
+BAND_CORE = 0.25        # A blend colour is an antialiasing band when erosion keeps less than this share.
 MIN_AREA = 20           # Regions and holes enclosing fewer source pixels are dropped as noise.
 POINT_BUDGET = 2500     # The polygons in the prompt are simplified until they fit this many points.
 TOLERANCES = (1.5, 2.0, 3.0, 4.0, 6.0)
@@ -42,8 +43,13 @@ def fmt(value):
 
 # ---------- Colours and regions ----------
 
-def palette(pixels, count):
-    """The main colours of `pixels` (N x 3 float32): grain and antialiasing fold into the colour they belong to."""
+def palette(pixels, count, opaque=None):
+    """The main colours of `pixels` (N x 3 float32): grain and antialiasing fold into the colour they belong to.
+
+    `opaque` is the image's opaque mask, whose True pixels are `pixels` in
+    row order; with it, thin antialiasing bands between two colours are
+    recognised and dropped even when they are common enough to pass MIN_SHARE.
+    """
     sample = Image.fromarray(pixels[None, :, :].astype(np.uint8), "RGB")
     colors = np.array(sample.quantize(MAX_COLORS, Image.Quantize.MEDIANCUT).getpalette()[:MAX_COLORS * 3],
                       np.float32).reshape(-1, 3)
@@ -56,12 +62,47 @@ def palette(pixels, count):
         nearest = np.argmin(((pixels[:, None, :] - colors[None, :, :]) ** 2).sum(-1), axis=1)
         shares = np.bincount(nearest, minlength=len(colors)) / count
         keep = shares >= MIN_SHARE
+        if keep.all() and opaque is not None:
+            keep &= ~antialiasing_bands(colors, nearest, opaque)
         if keep.all() or not keep.any():
             break
         colors = colors[keep]
     # The median of the pixels each colour claims ignores antialiasing.
     colors = np.array([np.median(pixels[nearest == index], axis=0) for index in range(len(colors))], np.float32)
     return colors, shares
+
+
+def antialiasing_bands(colors, nearest, opaque):
+    """Flag colours that are only the soft edge between two other colours.
+
+    Such a colour lies on the blend between two other colours, and its pixels
+    form strips one or two pixels wide: one step of erosion removes nearly all
+    of them. Strongly antialiased artwork can make these bands common enough
+    to look like a colour, which would trace as a thin outline around shapes.
+    """
+    labels = np.full(opaque.shape, -1, np.int16)
+    labels[opaque] = nearest
+    flags = np.zeros(len(colors), bool)
+    if len(colors) < 3:
+        return flags
+    for index, color in enumerate(colors):
+        blended = False
+        for first in range(len(colors)):
+            for second in range(first + 1, len(colors)):
+                if index in (first, second):
+                    continue
+                a, b = colors[first], colors[second]
+                span = a - b
+                t = float(np.clip((color - b) @ span / max(span @ span, 1e-6), 0, 1))
+                if 0.1 < t < 0.9 and np.abs(color - (b + t * span)).max() <= SAME_COLOR:
+                    blended = True
+        if not blended:
+            continue
+        mask = (labels == index).astype(np.uint8)
+        total = int(mask.sum())
+        core = int(cv2.erode(mask, np.ones((3, 3), np.uint8)).sum())
+        flags[index] = total > 0 and core < BAND_CORE * total
+    return flags
 
 
 def upscaled_labels(rgba, colors):
@@ -374,7 +415,7 @@ def measure(image):
               "size": (width, height)}
     if not count:
         return result
-    colors, shares = palette(rgba[:, :, :3][opaque].astype(np.float32), count)
+    colors, shares = palette(rgba[:, :, :3][opaque].astype(np.float32), count, opaque)
     labels, factor = upscaled_labels(rgba, colors)
     order = np.argsort(-shares)
 
