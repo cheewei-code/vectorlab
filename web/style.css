@@ -115,37 +115,9 @@ figcaption span:last-child { color: var(--muted); font-weight: 450; font-variant
   .canvas-grid { grid-template-columns: 1fr; }
   .canvas { height: 65vw; }
 }
-.connection-heading, .settings-heading, .settings-actions {
+.connection-heading {
   display: flex;
   justify-content: space-between;
   align-items: baseline;
   gap: 12px;
 }
-#settings {
-  width: min(460px, calc(100% - 32px));
-  max-height: calc(100% - 32px);
-  color: var(--ink);
-  background: white;
-  border: 1px solid var(--line);
-  border-radius: 13px;
-  padding: 24px;
-  box-shadow: 0 16px 50px #131c3233;
-}
-#settings::backdrop { background: #131c3277; }
-.settings-heading { margin-bottom: 9px; }
-.settings-heading h2 { font-size: 1.2rem; margin: 0; }
-#settings-form label { display: block; font-size: .84rem; font-weight: 650; margin: 13px 0 5px; }
-#settings-form input {
-  width: 100%;
-  padding: 9px 10px;
-  color: var(--ink);
-  font: inherit;
-  border: 1px solid #bfc9dc;
-  border-radius: 7px;
-}
-#settings-form input:focus-visible { outline: 3px solid #4567f3; outline-offset: 2px; }
-#settings-status { margin: 10px 0 0; color: #a32635; font-size: .84rem; }
-#settings-status:empty { display: none; }
-.settings-actions { align-items: center; justify-content: flex-end; margin-top: 18px; }
-.settings-actions .primary { margin: 0; width: auto; }
-#settings-remove { border: 0; background: transparent; color: #a32635; font-weight: 600; }

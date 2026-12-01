@@ -8,9 +8,6 @@ const download = el("download");
 const drop = el("drop");
 const original = el("original");
 const vector = el("vector");
-const settings = el("settings");
-const settingsChoice = el("settings-choice");
-const settingsType = el("settings-type");
 const diffLayer = document.querySelector("#vector-canvas .diff-layer");
 const SVG_NS = "http://www.w3.org/2000/svg";
 const AI = "AI reconstruction";
@@ -40,8 +37,6 @@ const panes = ["original", "vector"].map(name => {
   const canvas = el(`${name}-canvas`);
   return {canvas, stage: canvas.querySelector(".stage"), overlay: canvas.querySelector(".selection-layer"), expected: null};
 });
-let savedConnections = [];
-let saving = false;
 let imageFile;
 let imageSize;          // {width, height} of the source as displayed (EXIF-oriented).
 let imageToken = 0;     // Changes with the source image, so late replies are dropped.
@@ -79,7 +74,6 @@ function setBusy(value) {
   busy = value;
   fileInput.disabled = value;
   el("sample").disabled = value;
-  el("settings-open").disabled = value || !modes.size;
   connection.disabled = value || !modes.size;
   generateButton.disabled = value || !imageFile || !modes.size;
   updateControls();
@@ -1057,7 +1051,7 @@ for (const pane of panes) {
 }
 // Hold Space over a preview to pan temporarily, unless typing in a field.
 document.addEventListener("keydown", event => {
-  if (event.code !== "Space" || isTyping(event.target) || settings.open) return;
+  if (event.code !== "Space" || isTyping(event.target)) return;
   if (!spaceHeld && !hoverPane) return;
   event.preventDefault();
   if (!spaceHeld) {
@@ -1095,122 +1089,18 @@ function showConnections(available, selected = connection.value) {
   updateControls();
 }
 
-const providerDefaults = {
-  codex: {label: "Codex", note: "Uses the Codex CLI installed and signed in on this Mac."},
-  "openai-compatible": {
-    label: "Local vision",
-    url: "http://127.0.0.1:11434/v1/chat/completions",
-    note: "Use a local vision server or enter your hosted provider’s endpoint.",
-  },
-  anthropic: {
-    label: "Claude",
-    url: "https://api.anthropic.com/v1/messages",
-    key_env: "ANTHROPIC_API_KEY",
-    note: "Uses your Anthropic API account.",
-  },
-  command: {note: "Edit this custom command in your local connections file."},
-};
-
-function fillSettings(config) {
-  settingsType.value = config.type;
-  const api = ["openai-compatible", "anthropic"].includes(config.type);
-  const command = config.type === "command";
-  for (const [id, field] of [["label", "label"], ["url", "url"], ["key", "key_env"], ["model", "model"]]) {
-    el(`settings-${id}`).value = config[field] || "";
-  }
-  settingsType.disabled = command;
-  el("settings-label").disabled = command;
-  el("settings-model").disabled = command;
-  el("settings-model").required = api;
-  el("settings-model").placeholder = api ? "Vision-capable model ID" : "Optional";
-  el("settings-endpoint").hidden = !api;
-  el("settings-url").required = api;
-  el("settings-url").disabled = !api;
-  el("settings-key").disabled = !api;
-  el("settings-key").required = config.type === "anthropic";
-  el("settings-provider-note").textContent = providerDefaults[config.type].note;
-  el("settings-status").textContent = "";
-  el("settings-remove").hidden = command || !settingsChoice.value;
-  el("settings-save").disabled = command;
-}
-
-function chooseSettings() {
-  const chosen = savedConnections.find(config => config.id === settingsChoice.value);
-  fillSettings(chosen || {type: "codex", ...providerDefaults.codex});
-}
-
-el("settings-open").addEventListener("click", async () => {
-  el("settings-open").disabled = true;
+// The server reloads connections.json when it changes, so refresh the list
+// when the person comes back to this tab, for example after editing the file.
+async function refreshConnections() {
+  if (busy) return;
   try {
-    const response = await fetch("/api/settings");
-    const result = await response.json();
-    if (!response.ok) throw new Error(result.error);
-    savedConnections = result;
-    settingsChoice.replaceChildren(
-      new Option("Add a connection", ""),
-      ...savedConnections.map(config => new Option(config.label, config.id)),
-    );
-    chooseSettings();
-    settings.showModal();
-  } catch (error) {
-    status(error.message, true);
-  } finally {
-    el("settings-open").disabled = busy;
-  }
-});
-el("settings-close").addEventListener("click", () => { if (!saving) settings.close(); });
-settings.addEventListener("cancel", event => { if (saving) event.preventDefault(); });
-settingsChoice.addEventListener("change", chooseSettings);
-settingsType.addEventListener("change", () => {
-  fillSettings({type: settingsType.value, ...providerDefaults[settingsType.value]});
-});
-
-async function writeSettings(action) {
-  if (saving) return;
-  const data = {action, id: settingsChoice.value || null};
-  if (action === "save") {
-    data.connection = {
-      type: settingsType.value,
-      label: el("settings-label").value,
-      url: el("settings-url").value,
-      model: el("settings-model").value,
-      key_env: el("settings-key").value,
-    };
-  }
-  saving = true;
-  el("settings-save").disabled = true;
-  el("settings-remove").disabled = true;
-  const errorMessage = el("settings-status");
-  errorMessage.textContent = "";
-  try {
-    const response = await fetch("/api/settings", {
-      method: "POST",
-      headers: {"Content-Type": "application/json"},
-      body: JSON.stringify(data),
-    });
-    const result = await response.json();
-    if (!response.ok) throw new Error(result.error);
-    // Reload the list so each connection's refinement support stays accurate.
-    const listing = await fetch("/api/connections");
-    if (!listing.ok) throw new Error("Connections could not be reloaded.");
-    showConnections(await listing.json(), action === "save" ? result.id : connection.value);
-    settings.close();
-    status(action === "save" ? "Connection saved and selected." : "Connection removed.");
-  } catch (error) {
-    if (settings.open) errorMessage.textContent = error.message;
-    else status(error.message, true);
-  } finally {
-    saving = false;
-    el("settings-save").disabled = settingsType.value === "command";
-    el("settings-remove").disabled = false;
+    const response = await fetch("/api/connections");
+    if (response.ok) showConnections(await response.json());
+  } catch {
+    // Keep the current list; the next attempt may succeed.
   }
 }
-
-el("settings-form").addEventListener("submit", event => {
-  event.preventDefault();
-  writeSettings("save");
-});
-el("settings-remove").addEventListener("click", () => writeSettings("remove"));
+window.addEventListener("focus", refreshConnections);
 
 async function init() {
   setBusy(true);

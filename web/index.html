@@ -34,7 +34,6 @@
         <section>
           <div class="connection-heading">
             <h2><label for="connection">Connection</label></h2>
-            <button type="button" class="text-button" id="settings-open" disabled>Settings</button>
           </div>
           <select id="connection" aria-describedby="connection-note" disabled></select>
           <p id="connection-note" class="hint">Loading connections…</p>
@@ -123,39 +122,5 @@
       </div>
     </div>
   </main>
-  <dialog id="settings" aria-labelledby="settings-title">
-    <div class="settings-heading">
-      <h2 id="settings-title">Connection settings</h2>
-      <button type="button" id="settings-close" class="text-button">Close</button>
-    </div>
-    <form id="settings-form">
-      <label for="settings-choice">Saved connection</label>
-      <select id="settings-choice"><option value="">Add a connection</option></select>
-      <label for="settings-type">Provider</label>
-      <select id="settings-type">
-        <option value="codex">Codex CLI</option>
-        <option value="openai-compatible">OpenAI-compatible API</option>
-        <option value="anthropic">Claude API</option>
-        <option value="command" disabled>Custom command</option>
-      </select>
-      <p class="hint" id="settings-provider-note"></p>
-      <label for="settings-label">Display name</label>
-      <input id="settings-label" required maxlength="80">
-      <div id="settings-endpoint" hidden>
-        <label for="settings-url">Endpoint URL</label>
-        <input id="settings-url" type="url" maxlength="500">
-        <label for="settings-key">API key environment variable</label>
-        <input id="settings-key" maxlength="100" spellcheck="false">
-        <p class="hint">Enter the variable name, such as OPENAI_API_KEY. VectorLab reads its value from the shell.</p>
-      </div>
-      <label for="settings-model">Model</label>
-      <input id="settings-model" maxlength="200" spellcheck="false">
-      <p id="settings-status" role="status"></p>
-      <div class="settings-actions">
-        <button type="button" id="settings-remove" hidden>Remove</button>
-        <button type="submit" class="primary" id="settings-save">Save connection</button>
-      </div>
-    </form>
-  </dialog>
 </body>
 </html>

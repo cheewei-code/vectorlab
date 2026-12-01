@@ -7,10 +7,8 @@ from io import BytesIO
 import json
 from pathlib import Path
 import sys
-from tempfile import NamedTemporaryFile
 from threading import BoundedSemaphore, Lock
 from urllib.parse import parse_qs, urlsplit
-from uuid import uuid4
 import xml.etree.ElementTree as ET
 
 from jsonschema import ValidationError
@@ -18,7 +16,7 @@ from PIL import Image, ImageOps, UnidentifiedImageError
 
 from providers import (REVIEW_TIMEOUT, ProviderError, generate_scene, label_parts, load_connections,
                        refine_prompt, refine_scene, review_prompt, review_rounds, review_scene,
-                       supports_refine, uses_outlines, validate_connections)
+                       supports_refine, uses_outlines)
 import outlines
 import refine
 from scene import remove_backgrounds, render_scene
@@ -27,12 +25,10 @@ from vectorlab import smart, trace
 ROOT = Path(__file__).resolve().parent
 MAX_UPLOAD = 16 * 1024 * 1024
 MAX_PIXELS = 8_000_000
-MAX_SETTINGS = 8192
 # A refinement carries the source file, a PNG render, and the scene as JSON.
 MAX_REFINE_BODY = 96 * 1024 * 1024
 MAX_RENDER = 48 * 1024 * 1024
 MAX_SCENE = 2_000_000
-EDITABLE_TYPES = {"codex", "anthropic", "openai-compatible"}
 STATIC = {
     "/": ("web/index.html", "text/html; charset=utf-8"),
     "/style.css": ("web/style.css", "text/css; charset=utf-8"),
@@ -80,8 +76,6 @@ class Handler(BaseHTTPRequestHandler):
                    "refine": supports_refine(config), "review": review_rounds(config)}
                   for identifier, config in self.server.connections.items()),
             ])
-        elif path == "/api/settings":
-            self.send_json(200, self.connection_settings())
         elif path in STATIC:
             filename, mime = STATIC[path]
             self.send_data(200, mime, (ROOT / filename).read_bytes())
@@ -92,9 +86,6 @@ class Handler(BaseHTTPRequestHandler):
         if not self.local_request():
             return
         target = urlsplit(self.path)
-        if target.path == "/api/settings":
-            self.update_settings()
-            return
         if target.path in {"/api/refine", "/api/review"}:
             self.refine(parse_qs(target.query).get("connection", [""])[0], target.path == "/api/review")
             return
@@ -120,55 +111,6 @@ class Handler(BaseHTTPRequestHandler):
             self.generate(connection, config, self.rfile.read(length))
         finally:
             self.server.slots.release()
-
-    def connection_settings(self):
-        return [
-            {"id": identifier, **{
-                key: config[key] for key in ("type", "label", "url", "model", "key_env")
-                if key in config
-            }}
-            for identifier, config in self.server.connections.items()
-        ]
-
-    def update_settings(self):
-        try:
-            length = int(self.headers.get("Content-Length", "0"))
-            if self.headers.get_content_type() != "application/json" or not 0 < length <= MAX_SETTINGS:
-                raise ValueError("Invalid connection settings request.")
-            data = json.loads(self.rfile.read(length))
-            if not isinstance(data, dict) or data.get("action") not in ("save", "remove"):
-                raise ValueError("Choose to save or remove a connection.")
-            identifier = data.get("id")
-            if identifier is not None and not isinstance(identifier, str):
-                raise ValueError("Invalid connection ID.")
-            with self.server.settings_lock:
-                updated = self.server.connections.copy()
-                if identifier is not None and (identifier not in updated or updated[identifier]["type"] == "command"):
-                    raise ValueError("This connection cannot be changed here.")
-                if data["action"] == "remove":
-                    if identifier is None:
-                        raise ValueError("Choose a connection to remove.")
-                    del updated[identifier]
-                else:
-                    identifier = identifier or uuid4().hex
-                    incoming = data.get("connection")
-                    if not isinstance(incoming, dict) or incoming.get("type") not in EDITABLE_TYPES:
-                        raise ValueError("Choose a supported connection type.")
-                    if not all(isinstance(value, str) for value in incoming.values()):
-                        raise ValueError("Settings fields must be text.")
-                    fields = ("type", "label", "model") if incoming["type"] == "codex" else (
-                        "type", "label", "url", "model", "key_env")
-                    updated[identifier] = {key: incoming[key].strip() for key in fields if incoming.get(key, "").strip()}
-                    validate_connections(updated)
-                save_connections(self.server.connections_path, updated)
-                self.server.connections = updated
-        except (ValueError, TypeError, RecursionError) as error:
-            self.send_json(400, {"error": str(error)})
-            return
-        except OSError:
-            self.send_json(500, {"error": "VectorLab could not write the local connections file."})
-            return
-        self.send_json(200, {"id": identifier, "connections": self.connection_settings()})
 
     def generate(self, connection, config, data):
         try:
@@ -374,16 +316,55 @@ def decode_base64(value, limit, name):
         raise ValueError(f"The {name} is not valid base64 data.") from error
 
 
-def save_connections(path, connections):
-    with NamedTemporaryFile(mode="w", dir=path.parent, encoding="utf-8", delete=False) as file:
-        temporary = Path(file.name)
+class VectorLabServer(ThreadingHTTPServer):
+    """The HTTP server, holding the connections from connections.json.
+
+    The file is the only place connections are configured. It is reloaded
+    whenever it changes, so edits apply without a restart. An edit that fails
+    validation is reported in the terminal and the last good settings stay.
+    """
+
+    def __init__(self, address, handler, connections_path, required):
+        super().__init__(address, handler)
+        self.connections_path = connections_path
+        self.slots = BoundedSemaphore(2)
+        self._lock = Lock()
+        self._stamp = None
+        self._connections = {}
+        self._reload(strict=True, required=required)
+
+    @property
+    def connections(self):
+        self._reload()
+        return self._connections
+
+    def _reload(self, strict=False, required=False):
         try:
-            json.dump(connections, file, indent=2)
-            file.write("\n")
-            file.close()
-            temporary.replace(path)
-        finally:
-            temporary.unlink(missing_ok=True)
+            info = self.connections_path.stat()
+            stamp = (info.st_mtime_ns, info.st_size)
+        except FileNotFoundError:
+            if required:
+                raise
+            stamp = None
+        with self._lock:
+            if stamp == self._stamp:
+                return
+            first, self._stamp = self._stamp is None and not self._connections, stamp
+            if stamp is None:
+                self._connections = {}
+                print(f"VectorLab: {self.connections_path} was removed; no AI connections.", flush=True)
+                return
+            try:
+                loaded = load_connections(self.connections_path)
+            except (OSError, ValueError, TypeError, RecursionError) as error:
+                if strict:
+                    raise
+                print(f"VectorLab: {self.connections_path} not reloaded, keeping the previous connections: "
+                      f"{error}", file=sys.stderr, flush=True)
+                return
+            self._connections = loaded
+            if not first:
+                print(f"VectorLab: reloaded {len(loaded)} connection(s) from {self.connections_path}", flush=True)
 
 
 def main():
@@ -392,15 +373,10 @@ def main():
     parser.add_argument("--connections", type=Path, help="Trusted local JSON connection configuration")
     args = parser.parse_args()
     try:
-        connections_path = args.connections or ROOT / "connections.json"
-        connections = load_connections(connections_path) if args.connections or connections_path.exists() else {}
-        server = ThreadingHTTPServer(("127.0.0.1", args.port), Handler)
-    except (OSError, ValueError, TypeError) as error:
+        server = VectorLabServer(("127.0.0.1", args.port), Handler, args.connections or ROOT / "connections.json",
+                                 required=args.connections is not None)
+    except (OSError, ValueError, TypeError, RecursionError) as error:
         parser.error(str(error))
-    server.connections = connections
-    server.connections_path = connections_path
-    server.settings_lock = Lock()
-    server.slots = BoundedSemaphore(2)
     with server:
         print(f"VectorLab is running at http://127.0.0.1:{server.server_port}", flush=True)
         try:

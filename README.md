@@ -341,101 +341,78 @@ no review round starts later than eight minutes after you click **Generate**, or
 with less than a minute of that budget left. Expect one to three minutes per
 review round with the Claude Code bridge.
 
-### Add AI connections
+### Configure AI connections
 
-Click **Settings** next to **Connection**. Select **Codex CLI**, **OpenAI-compatible
-API**, or **Claude API**, then click **Save connection**. The new connection is
-selected immediately. VectorLab saves it in the local `connections.json` file and
-loads it the next time the app starts. Changes made in Settings take effect
-without restarting. For API connections, enter the name of the key variable
-available in the shell running VectorLab. Key values stay out of the app.
+AI connections are configured in one place: `connections.json` in the
+repository folder, or the file passed with `--connections`. The web app has no
+settings screen. VectorLab reloads the file whenever it changes, so edits apply
+without a restart; switch back to the browser tab and the connection list
+refreshes. An edit that fails validation is reported in the terminal running
+VectorLab, and the last good connections stay in use.
 
-You can also edit the connection file manually, for example to add a custom
-command. Replace the example model names with vision-capable models available
-to your setup and remove entries you do not use.
-
-```json
-{
-  "codex": {
-    "label": "Codex CLI",
-    "type": "codex"
-  },
-  "local-vision": {
-    "label": "Local vision",
-    "type": "openai-compatible",
-    "url": "http://127.0.0.1:11434/v1/chat/completions",
-    "model": "your-local-vision-model"
-  },
-  "openai": {
-    "label": "OpenAI API",
-    "type": "openai-compatible",
-    "url": "https://api.openai.com/v1/chat/completions",
-    "model": "your-openai-vision-model",
-    "key_env": "OPENAI_API_KEY"
-  },
-  "claude": {
-    "label": "Claude API",
-    "type": "anthropic",
-    "url": "https://api.anthropic.com/v1/messages",
-    "model": "your-claude-vision-model",
-    "key_env": "ANTHROPIC_API_KEY"
-  },
-  "custom-agent": {
-    "label": "Custom agent",
-    "type": "command",
-    "command": ["/absolute/path/to/your-vectorlab-bridge"]
-  }
-}
-```
-
-Start or restart VectorLab with that file:
+Start from the example, then delete the entries you do not use:
 
 ```sh
-.venv/bin/python -m webapp --connections /path/to/connections.json
+cp connections.example.json connections.json
 ```
 
-- **Codex CLI** uses a recent installed and signed-in `codex` executable. It
-  runs non-interactively with a read-only sandbox.
-- **Local vision** uses a server such as Ollama with an image-capable model that
-  accepts OpenAI-compatible chat requests. The image stays on the machine when
-  the endpoint and model both run locally.
-- **Hosted APIs** use credentials from your local shell environment. The config
-  stores variable names. Keep key values out of the file. Generating sends the
-  selected image to that provider.
-- **Custom agents** use a trusted executable or wrapper you supply. VectorLab
-  sends a JSON object on stdin with `task` (`generate`, `refine`, or
-  `review`), `image` (temporary PNG path of the source), `images` (a list of
-  `label` and `path` entries in prompt order), `width`, `height`, `prompt`
-  (including the scene schema), `timeout` (seconds before VectorLab stops the
-  command), and `model` when the connection sets one. The wrapper must write
-  one scene JSON object to stdout, or `{"model": "...", "scene": {...}}` to
-  report the model it used, and exit successfully within `timeout`. It can use any agent that can read the
-  images and return that format. Bridges written before refinement keep
-  working for generation, because `image` is unchanged. A refinement sends four
-  images, so a custom connection can refine only after its bridge reads every
-  entry in `images` and its connection sets `"refine": true`. Codex, the
-  OpenAI-compatible connections, and the Claude API support refinement without
-  extra settings.
+`connections.json` is ignored by git because it holds local paths. Keep API key
+values out of it: `key_env` names a variable in the shell that runs VectorLab.
 
-To use a Claude subscription without an API key, run the
-[Claude Code bridge](bridges/claude_code.py) as a custom agent. It needs a
-signed-in `claude` CLI and supports refinement and self-review. `model` chooses
-the Claude model; without it, Claude Code uses its own default. The model
-Claude Code reports using appears beside the connection name under the preview.
+Every entry is keyed by a connection ID (letters, numbers, and hyphens) and has
+a `label` and a `type`:
 
-```json
-"claude-code": {
-  "label": "Claude (subscription)",
-  "type": "command",
-  "refine": true,
-  "outlines": true,
-  "review": 2,
-  "model": "claude-opus-5-5",
-  "command": ["/absolute/path/to/.venv/bin/python", "/absolute/path/to/bridges/claude_code.py"]
-}
-```
+| Type | For | Required | Optional |
+|---|---|---|---|
+| `command` | A trusted local bridge, such as the Claude Code bridge | `command` (argument list) | `model`, `refine`, `outlines`, `review` |
+| `anthropic` | The Claude API with an API key | `url`, `model`, `key_env` | `outlines` (default on), `review` (default 2) |
+| `codex` | The signed-in Codex CLI | | `model` |
+| `openai-compatible` | Ollama, LM Studio, OpenAI, and similar | `url`, `model` | `key_env`, `outlines` |
 
-The app validates and renders the returned scene locally. Claude can only read
-the images it is given. Rendering and scoring stay in VectorLab, and the bridge
-grants Claude no shell access. Check the side-by-side preview before exporting. When a reply cannot
-be read, the start and end of it are printed in the terminal running the app.
+Options:
+
+- `model`: the model to use. For a command it is passed to the bridge in the
+  request; the Claude Code bridge passes it to `claude --model`.
+- `refine`: a command bridge reads every image in `images`, so it can refine
+  selected areas and self-review. Built-in types always can.
+- `outlines`: VectorLab traces the image and fits the geometry, and the model
+  only names the parts. See [Traced outlines](#traced-outlines-claude-names-vectorlab-draws).
+  On by default for `anthropic`; never available for `codex`.
+- `review`: 0 to 2 self-review rounds after generating, for `anthropic` and
+  `command` connections. A command also needs `"refine": true`.
+
+The connections in the example:
+
+- **Claude (subscription)** runs the [Claude Code bridge](bridges/claude_code.py)
+  with a signed-in `claude` CLI, so no API key is needed. Replace the two paths
+  with absolute paths on your machine. The model Claude Code reports using
+  appears beside the connection name under the preview. Claude only reads the
+  images it is given; rendering and scoring stay in VectorLab, and the bridge
+  grants no shell access.
+- **Claude API** uses `ANTHROPIC_API_KEY` from your shell.
+- **Codex** uses a recent installed and signed-in `codex` executable,
+  non-interactively with a read-only sandbox. Codex draws the scene itself and
+  never receives traced outlines.
+- **Qwen (local)** uses Ollama with an image-capable model. The image stays on
+  the machine when the endpoint and model both run locally. Add
+  `"outlines": true` to try the traced-outline mode with it.
+- **OpenAI API** and other hosted APIs send the image to that provider.
+
+#### Custom command bridges
+
+VectorLab runs the command and sends one JSON object on stdin:
+
+- `task`: `generate`, `label`, `refine`, or `review`.
+- `image`: temporary PNG path of the source; `images`: a list of `label` and
+  `path` entries in prompt order.
+- `width`, `height`, and `prompt`, the full instructions.
+- `timeout`: seconds before VectorLab stops the command.
+- `model`: present when the connection sets one.
+
+The command must print one JSON object to stdout and exit successfully within
+`timeout`: a scene for `generate`, `refine`, and `review`, or
+`{"title": ..., "parts": [...]}` for `label`. It may wrap the object as
+`{"model": "...", "scene": <object>}` to report the model it used. Bridges
+written before refinement keep working for generation, because `image` is
+unchanged. When a reply cannot be read, its start and end are printed in the
+terminal running the app.
