@@ -420,11 +420,14 @@ Options:
     stay curves. A shape partly covered by others (a seat under its outline,
     the hole of a donut chart) becomes a whole rectangle, rounded rectangle,
     circle, or ellipse when one matches what is visible, and changes no
-    visible pixel.
+    visible pixel. Donut and pie chart slices become exact arcs and straight
+    cuts, with one centre and shared radii for the whole chart.
   - **Draw thin bars as stroked lines**: straight bars of even width (chair
-    legs, legend lines, creases) become one `<line>` with a stroke width.
-    Recolour these with `stroke`, not `fill`; turn the option off for
-    fill-only output.
+    legs, legend lines, creases) become one `<line>` with a stroke width, and
+    a filled shape with a drawn outline (a seat) becomes one shape with fill
+    and stroke, the outline cut out of the line art around it. Recolour
+    strokes with `stroke`, not `fill`; turn the option off for fill-only
+    output.
 
   Version 2 is on for the Claude connections in the example while it is
   proven there; Precise Trace and the other connections stay on version 1.

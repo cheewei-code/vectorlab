@@ -53,7 +53,13 @@ MAX_SOLID_COLORS = 32
 MAX_BAR = 6.0           # Thickest region, in source pixels, drawn as a stroked line.
 BAR_RATIO = 4           # A bar is at least this many times longer than thick.
 BAR_TAPER = 0.5         # Most a bar's sides may converge over its length, in source pixels.
+OUTLINE_SHARE = 0.97    # Share of a band around a shape that must be its outline colour or hidden.
+PILL = 0.8              # Corner radii this share of the short half side or more are tried as fully round.
 UNDERLAP = 1.5          # Source pixels each region extends under the regions painted after it.
+SECTOR_CORNER = 3.0     # A slice's computed corners must lie this close to the traced ones.
+SECTOR_SNAP = 3.0       # Slices whose centres are this close belong to one chart.
+SECTOR_RADIUS = 2.5     # Radii of one chart this close are one radius.
+SECTOR_LINE = 1.5       # Cuts of one chart this close (and within a degree) are one line.
 
 # Tidy lines (geometry 2 with tidy on): near-straight edges become exact lines.
 TIDY_MIN_LINE = 12      # Shortest straight stretch tested, in source pixels.
@@ -1374,7 +1380,7 @@ def assemble(measured, plan, title=None, automatic=False):
 
     if measured.get("geometry", 1) >= 2:
         order = [key for _, members in sequence for key in members]
-        changed = underlaps(measured, order, outlines, transparent_holes)
+        changed, top = underlaps(measured, order, outlines, transparent_holes)
         if measured.get("strokes"):
             for key in order:
                 contour = changed.get(key, outlines[key]["contour"])
@@ -1386,7 +1392,11 @@ def assemble(measured, plan, title=None, automatic=False):
                     changed.pop(key, None)
                     nodes[key] = {"style": {"stroke": nodes[key]["style"]["fill"], "stroke-width": thickness},
                                   "geometry": geometry}
+        if measured.get("strokes"):
+            outlined_shapes(measured, order, outlines, nodes, changed, transparent_holes, top)
         for key, contour in changed.items():
+            if nodes.get(key) is None:
+                continue
             style = dict(nodes[key]["style"])
             if isinstance(contour, tuple):
                 # A whole shape, partly covered by later regions.
@@ -1410,6 +1420,9 @@ def assemble(measured, plan, title=None, automatic=False):
         return clean_id(f"{kind}-{counts[kind]}", used, "shape")
 
     for part, members in sequence:
+        members = [key for key in members if nodes.get(key) is not None]
+        if not members:
+            continue
         name = clean_id(part, used, "part")
         if len(members) == 1:
             layers.append({"id": name, **nodes[members[0]]})
@@ -1560,6 +1573,8 @@ def fits_outline(distance):
 
 def shape_geometry(shape):
     """Scene geometry and rotation for a fitted shape."""
+    if shape[0] == "sector":
+        return {"type": "path", "d": sector_path(shape)}, None
     kind, cx, cy, a, b, angle, radius = shape
     angle = angle % 180
     if kind != "circle" and abs(angle - 90) <= 0.5:
@@ -1612,36 +1627,400 @@ def hidden_shape(contour, position, top, factor):
     candidates = [shape for shape in candidates if max(shape[3], shape[4]) <= 0.75 * HIDDEN_SIZE * extent]
     best = None
     for shape in candidates:
-        polygon = shape_polygon(shape) * factor - 0.5
-        both = np.vstack([polygon, contour * factor - 0.5])
-        x0, y0 = np.maximum(np.floor(both.min(0)).astype(int) - 2, 0)
-        x1, y1 = np.minimum(np.ceil(both.max(0)).astype(int) + 3, (columns, rows))
-        if x1 <= x0 or y1 <= y0:
-            continue
-        own = np.zeros((y1 - y0, x1 - x0), np.uint8)
-        cv2.fillPoly(own, [np.round((contour * factor - 0.5 - (x0, y0)) * 16).astype(np.int32).reshape(-1, 1, 2)],
-                     1, shift=4)
-        mask = np.zeros_like(own)
-        cv2.fillPoly(mask, [np.round((polygon - (x0, y0)) * 16).astype(np.int32).reshape(-1, 1, 2)], 1, shift=4)
-        later = (top[y0:y1, x0:x1] > position).astype(np.uint8)
-        # Anything visible the shape misses or adds deeper than the fit tolerance.
-        allowance = HIDDEN_SLACK * factor * factor
-        depth = PRIMITIVE_TOLERANCE * factor
-        missed = own & (1 - mask) & (1 - later)
-        spill = mask & (1 - own) & (1 - later)
-        if missed.any() and int((cv2.distanceTransform(1 - mask, cv2.DIST_L2, 3)[missed > 0] > depth).sum()) > allowance:
-            continue
-        if spill.any() and int((cv2.distanceTransform(1 - own, cv2.DIST_L2, 3)[spill > 0] > depth).sum()) > allowance:
+        changed = visible_change(shape_polygon(shape), contour, position, top, factor)
+        if changed is None:
             continue
         kind, _, _, a, b, _, radius = shape
         area = math.pi * a * b if kind != "rect" else 4 * a * b - (4 - math.pi) * radius * radius
         # The shape that changes the fewest visible pixels wins; then the
         # tightest, with a simpler kind winning a near tie.
-        score = (int(missed.sum() + spill.sum()),
-                 area * (1 + 0.02 * ["circle", "ellipse", "rect"].index(kind)))
+        score = (changed, area * (1 + 0.02 * ["circle", "ellipse", "rect"].index(kind)))
         if best is None or score < best[0]:
             best = score, shape
     return best[1] if best else None
+
+
+def visible_change(polygon, contour, position, top, factor):
+    """Visible pixels a replacement outline changes for a region, or None when it changes too much.
+
+    The region is the area inside `contour`, painted at `position`; `top` is
+    the paint position on top at each upscaled pixel. The replacement may add
+    area freely where later regions hide it. Anything visible it misses or
+    adds deeper than PRIMITIVE_TOLERANCE, beyond HIDDEN_SLACK source pixels,
+    rejects it. Returns the count of upscaled pixels that differ visibly.
+    """
+    rows, columns = top.shape
+    polygon = polygon * factor - 0.5
+    both = np.vstack([polygon, contour * factor - 0.5])
+    x0, y0 = np.maximum(np.floor(both.min(0)).astype(int) - 2, 0)
+    x1, y1 = np.minimum(np.ceil(both.max(0)).astype(int) + 3, (columns, rows))
+    if x1 <= x0 or y1 <= y0:
+        return None
+    own = np.zeros((y1 - y0, x1 - x0), np.uint8)
+    cv2.fillPoly(own, [np.round((contour * factor - 0.5 - (x0, y0)) * 16).astype(np.int32).reshape(-1, 1, 2)],
+                 1, shift=4)
+    mask = np.zeros_like(own)
+    cv2.fillPoly(mask, [np.round((polygon - (x0, y0)) * 16).astype(np.int32).reshape(-1, 1, 2)], 1, shift=4)
+    later = (top[y0:y1, x0:x1] > position).astype(np.uint8)
+    allowance = HIDDEN_SLACK * factor * factor
+    depth = PRIMITIVE_TOLERANCE * factor
+    missed = own & (1 - mask) & (1 - later)
+    spill = mask & (1 - own) & (1 - later)
+    if missed.any() and int((cv2.distanceTransform(1 - mask, cv2.DIST_L2, 3)[missed > 0] > depth).sum()) > allowance:
+        return None
+    if spill.any() and int((cv2.distanceTransform(1 - own, cv2.DIST_L2, 3)[spill > 0] > depth).sum()) > allowance:
+        return None
+    return int(missed.sum() + spill.sum())
+
+
+def sector_fit(contour):
+    """Geometry 2 tidy: a donut or pie slice as exact arcs and straight cuts, or None.
+
+    The outline splits at its corners into runs that are either arcs about
+    one centre (two for a ring slice, one for a pie slice) or straight cuts.
+    Cuts need not point at the centre; designers often cut a donut chart
+    with parallel or offset lines. Returns ("sector", centre, elements) where
+    elements follow the outline: ("arc", radius, large, sweep, a point on
+    it, traced length) or ("line", point, direction); corners are where
+    neighbouring elements meet.
+    """
+    points = resample(contour, SPACING)
+    if len(points) < 40:
+        return None
+    shift = int(np.argmax(turning(smooth(points, 0.5 / SPACING, True), max(2, int(2 / SPACING)))))
+    points = np.roll(points, -shift, axis=0)
+    found = corners(smooth(points, 0.5 / SPACING, True))
+    if len(found) not in (3, 4):
+        return None
+    runs = []
+    traced = [points[found[(number + 1) % len(found)]] for number in range(len(found))]
+    for number, begin in enumerate(found):
+        finish = found[(number + 1) % len(found)]
+        run = points[np.arange(begin, finish + (len(points) if finish <= begin else 0) + 1) % len(points)]
+        trimmed = run[int(1 / SPACING):len(run) - int(1 / SPACING)]  # Corners are softened by antialiasing.
+        if len(trimmed) < 8:
+            return None
+        middle, direction, rms, deviation, _ = line_fit(trimmed)
+        runs.append(("line", middle, direction) if rms <= TIDY_RMS and deviation <= TIDY_DEVIATION
+                    else ("arc", trimmed))
+    arcs = [run[1] for run in runs if run[0] == "arc"]
+    lines = [run for run in runs if run[0] == "line"]
+    if len(lines) != 2 or len(arcs) != len(found) - 2:
+        return None
+    # The longest arc fixes the centre; a short inner arc alone would place it loosely.
+    circle = circle_fit(max(arcs, key=len))
+    if not circle:
+        return None
+    centre = np.array(circle[:2])
+    elements = []
+    for run in runs:
+        if run[0] == "line":
+            elements.append(run)
+            continue
+        distance = np.linalg.norm(run[1] - centre, axis=1)
+        radius = float(np.median(distance))
+        error = np.abs(distance - radius)
+        if np.quantile(error, 0.95) > PRIMITIVE_TOLERANCE or error.max() > 2 * PRIMITIVE_TOLERANCE or radius < 3:
+            return None
+        angles = np.unwrap(np.arctan2(run[1][:, 1] - centre[1], run[1][:, 0] - centre[0]))
+        span = angles[-1] - angles[0]
+        elements.append(("arc", radius, abs(span) > math.pi, span > 0, run[1][len(run[1]) // 2], len(run[1])))
+    shape = ("sector", centre, elements, traced)
+    return shape if sector_corners(shape) is not None else None
+
+
+def sector_corners(shape):
+    """The corner after each element, where it meets the next one, or None if they do not meet.
+
+    A cut crosses a circle twice; the crossing nearest the traced corner is the one.
+    """
+    _, centre, elements, traced = shape
+    found = []
+    for number, element in enumerate(elements):
+        following = elements[(number + 1) % len(elements)]
+        if element[0] == "arc" and following[0] == "arc":
+            return None
+        if element[0] == "line" and following[0] == "line":
+            (_, p1, d1), (_, p2, d2) = element, following
+            cross = d1[0] * d2[1] - d1[1] * d2[0]
+            if abs(cross) < 1e-6:
+                return None
+            delta = p2 - p1
+            found.append(p1 + d1 * ((delta[0] * d2[1] - delta[1] * d2[0]) / cross))
+            continue
+        _, point, direction = element if element[0] == "line" else following
+        radius = (following if element[0] == "line" else element)[1]
+        offset = point - centre
+        b = float(offset @ direction)
+        root = b * b - (float(offset @ offset) - radius * radius)
+        if root < 0:
+            return None
+        crossings = [point + direction * (-b + sign * math.sqrt(root)) for sign in (-1, 1)]
+        found.append(min(crossings, key=lambda crossing: np.linalg.norm(crossing - traced[number])))
+    if any(np.linalg.norm(corner - near) > SECTOR_CORNER for corner, near in zip(found, traced)):
+        return None
+    return found
+
+
+def sector_points(shape, spacing=0.25):
+    """Outline points of a slice, for rasterising."""
+    _, centre, elements, _ = shape
+    corners_ = sector_corners(shape)
+    points = [corners_[-1]]
+    for number, element in enumerate(elements):
+        start, end = corners_[number - 1], corners_[number]
+        if element[0] == "arc":
+            first = math.atan2(*(start - centre)[::-1])
+            span = (math.atan2(*(end - centre)[::-1]) - first) % (2 * math.pi)
+            if not element[3]:
+                span -= 2 * math.pi
+            count = max(2, int(abs(span) * element[1] / spacing))
+            angles = first + np.linspace(0, span, count)
+            points.extend(np.column_stack([centre[0] + element[1] * np.cos(angles),
+                                           centre[1] + element[1] * np.sin(angles)]))
+        else:
+            points.append(end)
+    return np.array(points)
+
+
+def sector_path(shape):
+    """SVG path data with exact arcs for a slice."""
+    _, centre, elements, _ = shape
+    corners_ = sector_corners(shape)
+    start = corners_[-1]
+    data = [f"M{fmt(start[0])} {fmt(start[1])}"]
+    for number, element in enumerate(elements):
+        end = corners_[number]
+        if element[0] == "arc":
+            radius = fmt(element[1])
+            data.append(f"A{radius} {radius} 0 {int(element[2])} {int(element[3])} {fmt(end[0])} {fmt(end[1])}")
+        elif number < len(elements) - 1:
+            data.append(f"L{fmt(end[0])} {fmt(end[1])}")
+    return " ".join(data) + "Z"
+
+
+def harmonise_sectors(fits):
+    """Give slices of one chart one centre, shared radii, and shared cuts.
+
+    Each slice is fitted alone, so a donut's slices come out with centres a
+    pixel apart, radii that differ by a pixel or two, and the cut between two
+    slices fitted twice. The artist drew one centre, two radii, and one line
+    per cut; `fits` ({key: sector}) is updated in place to match.
+    """
+    keys = [key for key, shape in fits.items() if shape]
+    groups = []
+    for key in keys:
+        for group in groups:
+            if np.linalg.norm(fits[group[0]][1] - fits[key][1]) <= SECTOR_SNAP:
+                group.append(key)
+                break
+        else:
+            groups.append([key])
+    for group in groups:
+        if len(group) < 2:
+            continue
+        # Long arcs measure the centre and radii best, so they weigh most.
+        weights = np.array([max(element[5] for element in fits[key][2] if element[0] == "arc") for key in group], float)
+        centre = (np.array([fits[key][1] for key in group]) * weights[:, None]).sum(0) / weights.sum()
+        arcs = sorted((element[1], element[5]) for key in group for element in fits[key][2] if element[0] == "arc")
+        clusters = [[arcs[0]]]
+        for arc in arcs[1:]:
+            if arc[0] - clusters[-1][-1][0] <= SECTOR_RADIUS:
+                clusters[-1].append(arc)
+            else:
+                clusters.append([arc])
+        snapped = {radius: sum(r * w for r, w in cluster) / sum(w for _, w in cluster)
+                   for cluster in clusters for radius, _ in cluster}
+        lines = [(key, number) for key in group for number, element in enumerate(fits[key][2]) if element[0] == "line"]
+        merged = {}
+        for index, (key, number) in enumerate(lines):
+            _, point, direction = fits[key][2][number]
+            for other_key, other_number in lines[index + 1:]:
+                _, other_point, other_direction = fits[other_key][2][other_number]
+                parallel = abs(float(direction @ other_direction))
+                offset = other_point - point
+                if (other_key != key and parallel >= math.cos(math.radians(1))
+                        and abs(offset[0] * direction[1] - offset[1] * direction[0]) <= SECTOR_LINE):
+                    sign = 1 if direction @ other_direction > 0 else -1
+                    shared = ("line", (point + other_point) / 2, unit(direction + sign * other_direction))
+                    merged[(key, number)] = shared
+                    merged[(other_key, other_number)] = ("line", shared[1], sign * shared[2])
+        for key in group:
+            _, _, elements, traced = fits[key]
+            elements = [merged.get((key, number), element) if element[0] == "line"
+                        else ("arc", snapped[element[1]], *element[2:]) for number, element in enumerate(elements)]
+            candidate = ("sector", centre, elements, traced)
+            if sector_corners(candidate) is not None:
+                fits[key] = candidate
+
+
+def sector_shape(contour, position, top, factor, shape=None):
+    """A slice for a region, its cuts moved under later regions, or None.
+
+    A straight cut shared with a later slice moves UNDERLAP pixels outward,
+    beneath that slice, so no seam shows between slices. `shape` is a
+    sector_fit already made (and harmonised); without it one is fitted.
+    """
+    shape = shape or sector_fit(contour)
+    if not shape:
+        return None
+    _, centre, elements, traced = shape
+    rows, columns = top.shape
+    inside = contour.mean(axis=0)
+    def hidden(point, normal):
+        probe = (point + normal * 1.5) * factor
+        column, row = int(probe[0]), int(probe[1])
+        return 0 <= column < columns and 0 <= row < rows and top[row, column] > position
+
+    moved = []
+    for element in elements:
+        if element[0] == "line":
+            _, point, direction = element
+            normal = np.array([-direction[1], direction[0]])
+            if (inside - point) @ normal > 0:
+                normal = -normal
+            if hidden(point, normal):
+                element = ("line", point + normal * UNDERLAP, direction)
+        else:
+            # An arc under a later region grows (outer arc) or shrinks (inner arc) beneath it.
+            _, radius, large, sweep, point, length = element
+            outward = unit(point - centre)
+            if (inside - point) @ outward > 0:
+                outward = -outward
+            if hidden(point, outward):
+                radius += UNDERLAP if outward @ (point - centre) > 0 else -UNDERLAP
+                element = ("arc", radius, large, sweep, point, length)
+        moved.append(element)
+    shape = ("sector", centre, moved, traced)
+    if sector_corners(shape) is None:
+        return None
+    return shape if visible_change(sector_points(shape), contour, position, top, factor) is not None else None
+
+
+def node_shape(node):
+    """The shape tuple of a rect, circle, or ellipse node, or None."""
+    geometry, rotate = node.get("geometry", {}), node.get("rotate")
+    angle = rotate[0] if rotate else 0.0
+    if geometry.get("type") == "rect":
+        return ("rect", geometry["x"] + geometry["width"] / 2, geometry["y"] + geometry["height"] / 2,
+                geometry["width"] / 2, geometry["height"] / 2, angle, geometry.get("rx", 0.0))
+    if geometry.get("type") == "circle":
+        return ("circle", geometry["cx"], geometry["cy"], geometry["r"], geometry["r"], 0.0, 0.0)
+    if geometry.get("type") == "ellipse":
+        return ("ellipse", geometry["cx"], geometry["cy"], geometry["rx"], geometry["ry"], angle, 0.0)
+    return None
+
+
+def pill(shape, contour):
+    """A rounded rectangle with fully round ends when its corners nearly are and the outline agrees.
+
+    The shared primitive fitter caps corner radii below half the short side,
+    so a pill (a seat, a button) comes out with slightly square ends.
+    """
+    if shape[0] != "rect":
+        return shape
+    kind, cx, cy, a, b, angle, radius = shape
+    full = min(a, b)
+    if radius >= full or radius < PILL * full:
+        return shape
+    candidate = (kind, cx, cy, a, b, angle, full)
+    distance = np.abs(shape_distance(candidate, contour))
+    if np.quantile(distance, 0.95) <= PRIMITIVE_TOLERANCE and distance.max() <= 2 * PRIMITIVE_TOLERANCE:
+        return candidate
+    return shape
+
+
+def shape_mask(shape, factor, size):
+    """A shape rasterised at upscaled pixels (centres inside are filled)."""
+    mask = np.zeros(size, np.uint8)
+    polygon = np.round((shape_polygon(shape) * factor - 0.5) * 16).astype(np.int32).reshape(-1, 1, 2)
+    cv2.fillPoly(mask, [polygon], 1, shift=4)
+    return mask
+
+
+def outlined_shapes(measured, order, outlines, nodes, changed, transparent_holes, top):
+    """Geometry 2 strokes: a filled shape with a drawn outline becomes one shape with fill and stroke.
+
+    A chair seat is a rounded rectangle filled grey with a dark outline, but
+    the outline is traced as part of the line art around it. When a band just
+    outside a shape region belongs to one earlier region (the outline colour),
+    apart from bits that later regions cover, the shape takes that colour as
+    its stroke, as wide as the band, and the band is cut out of the line art.
+    The line art keeps UNDERLAP pixels under the stroke where other lines join,
+    so no seam shows. `nodes` and `changed` are updated in place.
+    """
+    factor = measured["factor"]
+    size = top.shape
+    position = {key: number for number, key in enumerate(order)}
+    used = set()
+    for key in order:
+        shape = node_shape(nodes[key]) if nodes.get(key) else None
+        if not shape or transparent_holes[key] or "fill" not in nodes[key]["style"] or max(shape[3], shape[4]) < 8:
+            continue
+        shape = pill(shape, outlines[key]["contour"])
+        inside = shape_mask(shape, factor, size)
+        bands = {}
+        for steps in range(1, int(MAX_BAR * 4) + 1):
+            width = steps / 4
+            grown = (shape[0], *shape[1:3], shape[3] + width, shape[4] + width, shape[5],
+                     shape[6] + width if shape[6] > 0 else 0.0)
+            band = (shape_mask(grown, factor, size) > 0) & (inside == 0)
+            owners = top[band]
+            values, counts = np.unique(owners, return_counts=True)
+            earlier = [(count, value) for value, count in zip(values, counts) if 0 <= value < position[key]]
+            if not earlier:
+                break
+            count, owner = max(earlier)
+            later = counts[values > position[key]].sum()
+            # The band must be the outline colour, or hidden by later regions.
+            if count + later < OUTLINE_SHARE * counts.sum() or count < 0.5 * counts.sum():
+                break
+            bands[width] = (order[owner], grown, band)
+        if len(bands) < 4 or max(bands) >= MAX_BAR:
+            continue  # Under a pixel is antialiasing; a band that never ends is an area, not an outline.
+        width = max(bands)
+        line_art, grown, band = bands[width]
+        art = changed.get(line_art, outlines[line_art]["contour"])
+        if line_art in used or isinstance(art, tuple) or transparent_holes[line_art] or nodes.get(line_art) is None \
+                or nodes[line_art]["geometry"]["type"] != "path":
+            continue
+        # The line art without the band and the shape, keeping a little under the stroke where lines join.
+        silhouette = np.zeros(size, np.uint8)
+        cv2.fillPoly(silhouette, [np.round((art * factor - 0.5) * 16).astype(np.int32).reshape(-1, 1, 2)], 1, shift=4)
+        covered = band | (inside > 0)
+        rest = (silhouette & ~covered).astype(np.uint8)
+        reach = max(1, round(UNDERLAP * factor))
+        disk = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * reach + 1, 2 * reach + 1))
+        # Slivers left along the stroke where the drawn outline was a little
+        # wider are its antialiased rim, not line work; drop them.
+        found, pieces_, stats, _ = cv2.connectedComponentsWithStats(rest, connectivity=8)
+        cored = np.zeros(found, bool)
+        cored[np.unique(pieces_[cv2.erode(rest, np.ones((factor + 1, factor + 1), np.uint8)) > 0])] = True
+        near = cv2.dilate(covered.astype(np.uint8), disk) > 0
+        for number in range(1, found):
+            x, y, w, h = stats[number, :4]
+            piece = pieces_[y:y + h, x:x + w] == number
+            if not cored[number] and near[y:y + h, x:x + w][piece].all():
+                rest[y:y + h, x:x + w][piece] = 0
+        rest = rest > 0
+        rest = (rest | (cv2.dilate(rest.astype(np.uint8), disk).astype(bool) & covered & (silhouette > 0))).astype(np.uint8)
+        contours, _ = cv2.findContours(rest, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
+        fit = fit_closed_tidy if measured.get("tidy") else fit_closed
+        width_px, height_px = measured["size"]
+        pieces = [fit(to_border(outset((contour.reshape(-1, 2).astype(np.float64) + 0.5) / factor, 0.5 / factor, False),
+                                width_px, height_px, factor))
+                  for contour in contours if cv2.contourArea(contour) >= MIN_AREA * factor * factor]
+        stroke = nodes[line_art]["style"]["fill"]
+        middle = (shape[0], *shape[1:3], shape[3] + width / 2, shape[4] + width / 2, shape[5],
+                  shape[6] + width / 2 if shape[6] > 0 else 0.0)
+        geometry, rotate = shape_geometry(middle)
+        nodes[key] = {"style": {**nodes[key]["style"], "stroke": stroke, "stroke-width": width},
+                      "geometry": geometry, **({"rotate": rotate} if rotate else {})}
+        changed.pop(key, None)
+        changed.pop(line_art, None)
+        nodes[line_art] = ({"style": {"fill": stroke}, "geometry": {"type": "path", "d": " ".join(pieces)}}
+                           if pieces else None)
+        used.add(line_art)
 
 
 def bar_line(contour, canvas):
@@ -1699,7 +2078,8 @@ def underlaps(measured, order, outlines, transparent_holes):
     region under the upper one closes both: the visible edge is always the
     upper region's exact traced edge. Edges against earlier regions and
     against transparency do not move. Returns {region id: new contour} for
-    the regions that changed, in source pixels; with tidy, a region whose
+    the regions that changed, in source pixels, and the paint map (the paint
+    position on top at each upscaled pixel); with tidy, a region whose
     visible outline is a circle, ellipse, or rounded rectangle gets that
     whole shape instead (hidden_shape), as a shape tuple.
     """
@@ -1720,6 +2100,11 @@ def underlaps(measured, order, outlines, transparent_holes):
         for hole in transparent_holes[key]:
             cv2.fillPoly(top, [upscaled(hole["contour"])], -1, shift=4)
 
+    sectors = {}
+    if measured.get("tidy"):
+        sectors = {key: sector_fit(outlines[key]["contour"]) for key in order if not transparent_holes[key]}
+        harmonise_sectors(sectors)
+
     changed = {}
     for position, key in enumerate(order):
         corners_ = outlines[key]["contour"] * factor - 0.5
@@ -1734,6 +2119,11 @@ def underlaps(measured, order, outlines, transparent_holes):
         # fitted curve cannot show beyond it.
         later &= cv2.erode(later | own, inner)
         grow = cv2.dilate(own, disk) & later & (1 - own)
+        if sectors.get(key):
+            sector = sector_shape(outlines[key]["contour"], position, top, factor, sectors[key])
+            if sector:
+                changed[key] = sector
+                continue
         if not grow.any():
             continue
         if measured.get("tidy") and not transparent_holes[key]:
@@ -1745,7 +2135,7 @@ def underlaps(measured, order, outlines, transparent_holes):
         contour = max(contours, key=cv2.contourArea).reshape(-1, 2).astype(np.float64)
         changed[key] = to_border(outset((contour + np.array([x0, y0]) + 0.5) / factor, 0.5 / factor, False),
                                  width, height, factor)
-    return changed
+    return changed, top
 
 
 def plan_text(plan):

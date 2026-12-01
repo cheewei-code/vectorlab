@@ -104,7 +104,19 @@ Read [docs/ai-in-the-loop.md](docs/ai-in-the-loop.md) before adding any AI featu
    no deeper than 0.75 px beyond 4 source pixels; the fewest changed visible
    pixels wins. With `strokes` (`strokes=0` turns it off) `bar_line` draws a
    region whose two long sides are straight and parallel (under 0.5 px of
-   taper), at most 6 px thick and 4 times longer, as a stroked `line`.
+   taper), at most 6 px thick and 4 times longer, as a stroked `line`, and
+   `outlined_shapes` gives a whole shape a stroke when a band around it,
+   grown 0.25 px at a time, is one earlier region (or hidden) for at least 97%
+   and ends before 6 px; the band is cut out of that line art, which keeps
+   1.5 px under the stroke where other lines join, and thin rim slivers left
+   beside the stroke are dropped. Near-pill rounded rectangles (radius 80% of
+   the short half side or more) get fully round ends when the outline agrees
+   (`pill`). With tidy, `sector_fit` draws a region whose outline is two
+   concentric arcs (one for a pie slice) and two straight cuts as exact `A`
+   arcs; cuts need not be radial. `harmonise_sectors` gives slices within
+   3 px one centre (weighted by arc length), radii within 2.5 px one radius,
+   and neighbouring cuts within 1.5 px and 1 degree one line; a cut or arc
+   under a later slice moves 1.5 px beneath it.
    Version 1 output must stay byte-for-byte unchanged.
 4. **Paint order comes from containment, not from the model.** Regions are
    drawn over the holes other regions fill (no hairline seams); holes that
