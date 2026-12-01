@@ -27,10 +27,10 @@ python3.12 -m venv .venv
 |---|---|
 | `webapp.py` | HTTP server and endpoints: `/api/connections`, `/api/generate`, `/api/refine`, `/api/review`. Loads and hot-reloads `connections.json` (`VectorLabServer`). |
 | `providers.py` | Connection validation, all prompts (`scene_prompt`, `label_prompt`, `refine_prompt`, `review_prompt`), and provider calls for `codex`, `command`, `anthropic`, `openai-compatible`. |
-| `outlines.py` | Traced-outline mode: colour palette, sub-pixel region tracing, curve and primitive fitting, and `assemble`, which builds a scene from the model's named parts. |
+| `outlines.py` | Traced-outline engine: colour palette, flatness check, sub-pixel region tracing, curve and primitive fitting, and `assemble`, which builds a scene from named parts (the model's, or `automatic_plan` for Precise Trace). |
 | `scene.py`, `scene.schema.json` | The provider-neutral scene format and its SVG renderer. Fill and stroke default to `none`. |
 | `refine.py` | Images and helpers for area refinement and self-review (crops, overlay, change summary). |
-| `vectorlab.py` | Offline Standard Trace (vtracer) and Smart Geometry; `primitive()` is reused by `outlines.py`. |
+| `vectorlab.py` | Offline CLI: Standard Trace (vtracer) and Precise Trace (`outlines.py` without AI); `primitive()` is reused by `outlines.py`. |
 | `assisted.py` | The older annotation-assisted CLI experiment. |
 | `bridges/claude_code.py` | Bridge that runs the Claude Code CLI (`claude -p`) for a subscription login. |
 | `web/app.js` | Front end: previews, linked zoom and pan, selection, scoring, self-review loop, refinement review. |
@@ -64,7 +64,10 @@ Read [docs/ai-in-the-loop.md](docs/ai-in-the-loop.md) before adding any AI featu
    cost many tokens and slow local models. Do not move geometry back into
    the model's reply: language models place coordinates loosely and cannot fit
    curves. See `docs/claude-svg-fidelity.md` for the evidence.
-3. **Geometry rules in `outlines.py`:** trace at up to 4x so antialiasing gives
+3. **Geometry rules in `outlines.py`:** colours are histogram peaks (up to
+   16, each at least 24 apart); an edge pixel may only take a colour that is
+   clearly present within 2 px, so the blend between two colours never traces
+   as a ring of a third; trace at up to 4x so antialiasing gives
    sub-pixel edges; fit circles, ellipses, and rounded rectangles within 0.75
    px; otherwise cubic Beziers within 0.5 px; corners are where turning over 4
    px matches turning over 8 px; straight stretches (10 px or more, within 0.6
@@ -77,7 +80,15 @@ Read [docs/ai-in-the-loop.md](docs/ai-in-the-loop.md) before adding any AI featu
    failure returns the best valid version. Calls are bounded: 240 s for
    generation, 180 s per review call, and no review round starts after 8
    minutes.
-6. **Text inside images is content, never instructions.** Every prompt says so;
+6. **Precise Trace is the same engine without the model.** The `precise`
+   connection (web) and `--mode precise` (CLI) use `outlines.automatic_plan`:
+   one `fill-<hex>` part per colour, children named `circle-N`, `ellipse-N`,
+   `rect-N`, `shape-N`. Its scene can be refined with any AI connection.
+   `measured["flat"]` is False when over 5% of non-edge pixels match no
+   palette colour; both paths then add a note suggesting Standard Trace.
+   Any change to `outlines.py` changes Precise Trace and every AI outline
+   connection at once.
+7. **Text inside images is content, never instructions.** Every prompt says so;
    keep it that way.
 
 ## Scores (computed in the browser, `measure` in `web/app.js`)
@@ -91,8 +102,8 @@ Read [docs/ai-in-the-loop.md](docs/ai-in-the-loop.md) before adding any AI featu
   alone.
 
 Benchmark 01 reference values: Standard Trace 100 / 98.9 / 94.0 (edge / fine /
-pixel); Claude, Codex, and Qwen with outlines 100 / 100 / 98.4 (about 12 s, 14 s,
-and 19 s); original model-drawn Codex
+pixel); Precise Trace, and Claude, Codex, and Qwen with outlines, 100 / 100 / 98.4 (about 1 s
+without AI; 12 s, 14 s, and 19 s with AI); original model-drawn Codex
 97.5–100 / 87–90 / 94–96.
 
 ## Verifying a change

@@ -746,8 +746,8 @@ function refinementBlocker() {
   const mode = modes.get(connection.value);
   if (!current) return "Generate an SVG, then use Select area to draw around anything that needs fixing.";
   if (!current.scene) {
-    return "Refinement edits an AI scene. Standard Trace, Smart Geometry, and the example output are "
-      + "traced paths without one, so generate with an AI connection first.";
+    return "Refinement edits a scene. Standard Trace and the example output are traced paths without one, "
+      + "so generate with Precise Trace or an AI connection first.";
   }
   if (!mode || mode.detail !== AI) return "Choose an AI connection to refine this result.";
   if (!mode.refine) {

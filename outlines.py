@@ -15,9 +15,13 @@ from PIL import Image, ImageDraw, ImageFont
 
 from vectorlab import primitive
 
-MAX_COLORS = 6
+MAX_COLORS = 16         # Most colours a drawing is traced with; flat illustrations usually need far fewer.
 SAME_COLOR = 24         # Largest channel difference between shades treated as one colour.
-MIN_SHARE = 0.005       # Colours covering less of the opaque area are merged into the nearest one.
+MIN_PEAK = 0.0005       # A colour must fill this share of the opaque area with near-identical pixels.
+MIN_SHARE = 0.0005      # Colours covering less of the opaque area are merged into the nearest one.
+CLEAR_COLOR = 12        # A pixel this close to a palette colour clearly is that colour.
+NEARBY = 2              # Source pixels from a clear pixel within which its colour may appear.
+FLAT_RESIDUAL = 0.05    # Above this share of off-palette pixels away from edges, the image is not flat.
 BAND_CORE = 0.25        # A blend colour is an antialiasing band when erosion keeps less than this share.
 MIN_AREA = 20           # Regions and holes enclosing fewer source pixels are dropped as noise.
 POINT_BUDGET = 2500     # The polygons in the prompt are simplified until they fit this many points.
@@ -52,14 +56,7 @@ def palette(pixels, count, opaque=None):
     row order; with it, thin antialiasing bands between two colours are
     recognised and dropped even when they are common enough to pass MIN_SHARE.
     """
-    sample = Image.fromarray(pixels[None, :, :].astype(np.uint8), "RGB")
-    colors = np.array(sample.quantize(MAX_COLORS, Image.Quantize.MEDIANCUT).getpalette()[:MAX_COLORS * 3],
-                      np.float32).reshape(-1, 3)
-    merged = []
-    for color in colors:
-        if all(np.abs(color - other).max() > SAME_COLOR for other in merged):
-            merged.append(color)
-    colors = np.array(merged, np.float32)
+    colors = peaks(pixels, count)
     while True:
         nearest = np.argmin(((pixels[:, None, :] - colors[None, :, :]) ** 2).sum(-1), axis=1)
         shares = np.bincount(nearest, minlength=len(colors)) / count
@@ -72,6 +69,27 @@ def palette(pixels, count, opaque=None):
     # The median of the pixels each colour claims ignores antialiasing.
     colors = np.array([np.median(pixels[nearest == index], axis=0) for index in range(len(colors))], np.float32)
     return colors, shares
+
+
+def peaks(pixels, count):
+    """Candidate colours: the most common colours, each at least SAME_COLOR from the others.
+
+    Pixels are binned at 8 levels per channel, so grain and JPEG noise fall in
+    one bin. A flat area is a tall peak; antialiasing and gradients spread
+    thinly over many bins. Small but solid details (a dot, an eye) still form
+    a clear peak, which median-cut would merge into a larger neighbour.
+    """
+    bins = pixels.astype(np.int32) // 8
+    keys = (bins[:, 0] << 10) | (bins[:, 1] << 5) | bins[:, 2]
+    _, inverse, counts = np.unique(keys, return_inverse=True, return_counts=True)
+    chosen = []
+    for key in np.argsort(-counts):
+        if counts[key] < max(MIN_PEAK * count, 1) or len(chosen) >= MAX_COLORS:
+            break
+        color = pixels[inverse == key].mean(axis=0)
+        if all(np.abs(color - other).max() > SAME_COLOR for other in chosen):
+            chosen.append(color)
+    return np.array(chosen, np.float32)
 
 
 def antialiasing_bands(colors, nearest, opaque):
@@ -107,6 +125,55 @@ def antialiasing_bands(colors, nearest, opaque):
     return flags
 
 
+def off_palette(pixels, colors, opaque):
+    """Share of opaque pixels, away from colour edges, that no palette colour matches.
+
+    Edge pixels are skipped because antialiasing blends two colours there in
+    any flat drawing. What remains off the palette is shading, gradient, or
+    photographic texture.
+    """
+    distance = ((pixels[:, None, :] - colors[None, :, :]) ** 2).sum(-1)
+    nearest = np.argmin(distance, axis=1)
+    labels = np.full(opaque.shape, 255, np.uint8)
+    labels[opaque] = nearest
+    kernel = np.ones((3, 3), np.uint8)
+    interior = (cv2.dilate(labels, kernel) == cv2.erode(labels, kernel))[opaque]
+    if not interior.any():
+        return 0.0
+    far = np.sqrt(distance[np.arange(len(pixels)), nearest]) > SAME_COLOR
+    return float((far & interior).sum() / interior.sum())
+
+
+def clear_colors(rgb, colors):
+    """Each pixel's nearest colour, and whether the pixel clearly is that colour.
+
+    A pixel is clear when it is within CLEAR_COLOR of its colour, or when it is
+    not better explained as a blend of two other colours. The second case
+    keeps thin antialiased lines, which never reach their full colour but are
+    no blend of anything else.
+    """
+    pixels = rgb.reshape(-1, 3).astype(np.float32)
+    distance = np.sqrt(((pixels[:, None, :] - colors[None, :, :]) ** 2).sum(-1))
+    nearest = distance.argmin(-1)
+    own = distance[np.arange(len(pixels)), nearest]
+    clear = own <= CLEAR_COLOR
+    unclear = np.flatnonzero(~clear)
+    blend = np.full(len(unclear), np.inf, np.float32)
+    values, owners = pixels[unclear], nearest[unclear]
+    with np.errstate(all="ignore"):  # NumPy on macOS can warn spuriously inside matmul.
+        for first in range(len(colors)):
+            for second in range(first + 1, len(colors)):
+                a, b = colors[first], colors[second]
+                span = b - a
+                t = np.clip((values - a) @ span / max(float(span @ span), 1e-6), 0, 1)
+                gap = np.linalg.norm(values - (a + t[:, None] * span), axis=1)
+                others = (owners != first) & (owners != second)
+                blend[others] = np.minimum(blend[others], gap[others])
+    clear[unclear] = blend > own[unclear]
+    height, width = rgb.shape[:2]
+    return nearest.reshape(height, width), clear.reshape(height, width)
+
+
 def upscaled_labels(rgba, colors):
     """Label every pixel of a bicubic upscale with its nearest colour (-1 transparent).
 
@@ -127,14 +194,31 @@ def upscaled_labels(rgba, colors):
         opaque = np.argwhere(~transparent)
         source = opaque[np.clip(nearest - 1, 0, len(opaque) - 1)]
         rgb = rgb[source[:, :, 0], source[:, :, 1]]
+    # Where each colour may appear: within NEARBY source pixels of a pixel that
+    # clearly is that colour. The blend at the edge between two colours can
+    # sit close to a third colour (red into cream passes near pink); without
+    # this, the blend would trace as a thin ring of that third colour.
+    nearest_source, solid = clear_colors(rgb, colors)
+    solid &= ~transparent
+    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * NEARBY + 1, 2 * NEARBY + 1))
     size = (width * factor, height * factor)
     rgb = cv2.resize(rgb, size, interpolation=cv2.INTER_CUBIC).astype(np.int32)
     alpha = cv2.resize(alpha, size, interpolation=cv2.INTER_CUBIC)
     best = np.full(rgb.shape[:2], np.iinfo(np.int32).max, np.int32)
     labels = np.zeros(rgb.shape[:2], np.int16)
+    allowed_any = np.zeros(rgb.shape[:2], bool)
+    for index, color in enumerate(colors.astype(np.int32)):
+        nearby = cv2.dilate((solid & (nearest_source == index)).astype(np.uint8), kernel)
+        allowed = cv2.resize(nearby, size, interpolation=cv2.INTER_NEAREST) > 0
+        allowed_any |= allowed
+        distance = ((rgb - color) ** 2).sum(-1)
+        closer = allowed & (distance < best)
+        best[closer] = distance[closer]
+        labels[closer] = index
+    # Pixels with no clear colour nearby (rare: noise, tiny specks) take the nearest one.
     for index, color in enumerate(colors.astype(np.int32)):
         distance = ((rgb - color) ** 2).sum(-1)
-        closer = distance < best
+        closer = ~allowed_any & (distance < best)
         best[closer] = distance[closer]
         labels[closer] = index
     labels[alpha < 128] = -1
@@ -405,7 +489,9 @@ def shape_of(contour):
 def measure(image):
     """Trace the colour regions of an RGBA image.
 
-    Returns {"colors", "outlines", "transparent", "tolerance", "size"}. Each
+    Returns {"colors", "outlines", "transparent", "tolerance", "size",
+    "residual", "flat", "alpha"}; "flat" is False for shading, gradients, and
+    photos, which a few flat colours cannot represent. Each
     outline is {"id", "color", "hole_of", "bbox", "area", "points" (a coarse
     polygon for prompts), "contour" (source pixels)}.
     """
@@ -414,10 +500,12 @@ def measure(image):
     opaque = rgba[:, :, 3] >= 128
     count = int(opaque.sum())
     result = {"colors": [], "outlines": [], "transparent": True, "tolerance": TOLERANCES[0],
-              "size": (width, height)}
+              "size": (width, height), "residual": 0.0, "flat": True}
     if not count:
         return result
-    colors, shares = palette(rgba[:, :, :3][opaque].astype(np.float32), count, opaque)
+    pixels = rgba[:, :, :3][opaque].astype(np.float32)
+    colors, shares = palette(pixels, count, opaque)
+    residual = off_palette(pixels, colors, opaque)
     labels, factor = upscaled_labels(rgba, colors)
     order = np.argsort(-shares)
 
@@ -451,7 +539,8 @@ def measure(image):
         })
     result.update(
         colors=[{"hex": hex_color(colors[index]), "share": float(shares[index])} for index in order],
-        transparent=bool((rgba[:, :, 3] < 128).mean() >= 0.01), tolerance=tolerance)
+        transparent=bool((rgba[:, :, 3] < 128).mean() >= 0.01), tolerance=tolerance,
+        residual=residual, flat=residual <= FLAT_RESIDUAL)
     result["alpha"] = rgba[:, :, 3]
     return result
 
@@ -623,8 +712,28 @@ def transparent_inside(contour, alpha):
     return int(((alpha < 128) & (mask > 0)).sum()) >= MIN_AREA
 
 
-def assemble(measured, plan, title=None):
+SHAPE_NAMES = {"circle": "circle", "ellipse": "ellipse", "rect": "rect", "path": "shape"}
+
+
+def automatic_plan(measured):
+    """Name parts without a model: one part per colour, called fill-<hex>.
+
+    Used when no AI connection is chosen. Colour is the one grouping code can
+    be sure of; telling a hand from a tablet is what the AI connections add.
+    """
+    parts = {}
+    for outline in measured["outlines"]:
+        if not outline["hole_of"]:
+            parts.setdefault(outline["color"], []).append(outline["id"])
+    return {"parts": [{"id": "fill-" + color.lstrip("#"), "outlines": members} for color, members in parts.items()]}
+
+
+def assemble(measured, plan, title=None, automatic=False):
     """Build a scene from the measured regions, grouped into the plan's named parts.
+
+    With `automatic` (a plan from automatic_plan), shapes inside a part are
+    named by their type (circle-1, shape-2), and a colour split into several
+    groups by paint order is expected rather than worth a note.
 
     Regions are painted largest first, each without the holes that other
     regions fill, so neighbours overlap instead of leaving hairline seams.
@@ -714,16 +823,26 @@ def assemble(measured, plan, title=None):
                 sequence[-1][1].append(key)
             else:
                 sequence.append((owner[key], [key]))
-        notes.append("Some parts overlap each other in both directions, so they are split into several groups.")
+        if not automatic:
+            notes.append("Some parts overlap each other in both directions, so they are split into several groups.")
 
     used = set()
+    counts = {}
     layers = []
+
+    def child_name(name, number, node):
+        if not automatic:
+            return clean_id(f"{name}-{number}", used, "shape")
+        kind = SHAPE_NAMES[node["geometry"]["type"]]
+        counts[kind] = counts.get(kind, 0) + 1
+        return clean_id(f"{kind}-{counts[kind]}", used, "shape")
+
     for part, members in sequence:
         name = clean_id(part, used, "part")
         if len(members) == 1:
             layers.append({"id": name, **nodes[members[0]]})
             continue
-        children = [{"id": clean_id(f"{name}-{number}", used, "shape"), **nodes[key]}
+        children = [{"id": child_name(name, number, nodes[key]), **nodes[key]}
                     for number, key in enumerate(members, 1)]
         layers.append({"id": name, "children": children})
     scene = {"version": 1, "width": width, "height": height, "layers": layers}

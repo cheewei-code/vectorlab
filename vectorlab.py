@@ -1,5 +1,6 @@
-"""Offline raster-to-SVG tracing and conservative primitive fitting."""
+"""Offline raster-to-SVG tracing: Standard Trace (vtracer) and Precise Trace (fitted outlines)."""
 import argparse
+import sys
 from pathlib import Path
 import xml.etree.ElementTree as ET
 
@@ -74,60 +75,6 @@ def primitive(contour, tolerance):
                         transform=f"rotate({fmt(angle)} {fmt(x)} {fmt(y)})")
 
 
-def path_data(contour):
-    points = cv2.approxPolyDP(contour, 0.8, True).reshape(-1, 2).astype(float)
-    if len(points) < 3:
-        return ""
-    outgoing = np.roll(points, -1, axis=0) - points
-    lengths = np.linalg.norm(outgoing, axis=1)
-    directions = outgoing / lengths[:, None]
-    previous = np.roll(directions, 1, axis=0)
-    smooth = (previous * directions).sum(axis=1) > 0.7
-    tangents = previous + directions
-    tangents /= np.maximum(np.linalg.norm(tangents, axis=1, keepdims=True), 1e-6)
-    commands = [f"M{point(points[0])}"]
-    for i, length in enumerate(lengths):
-        j = (i + 1) % len(points)
-        if length > 12 or not (smooth[i] or smooth[j]):
-            commands.append(f"L{point(points[j])}")
-            continue
-        start = tangents[i] if smooth[i] and lengths[i - 1] <= 12 else directions[i]
-        end = tangents[j] if smooth[j] and lengths[j] <= 12 else directions[i]
-        commands.append(f"C{point(points[i] + start * length / 3)} "
-                        f"{point(points[j] - end * length / 3)} {point(points[j])}")
-    return " ".join(commands) + "Z"
-
-
-def smart(image, colors, tolerance):
-    rgba = np.asarray(image)
-    visible = rgba[:, :, 3] >= 128
-    root = ET.Element(f"{{{SVG}}}svg", viewBox=f"0 0 {image.width} {image.height}")
-    if visible.any():
-        samples = Image.fromarray(rgba[visible, :3][None, :, :])
-        quantized = samples.quantize(colors=colors, method=Image.Quantize.FASTOCTREE, dither=Image.Dither.NONE)
-        palette = quantized.getpalette()
-        labels = np.full(visible.shape, -1, dtype=np.int16)
-        labels[visible] = np.asarray(quantized).ravel()
-        for label in np.unique(labels[visible]):
-            fill = "#%02x%02x%02x" % tuple(palette[3 * label:3 * label + 3])
-            mask = (labels == label).astype(np.uint8)
-            contours, hierarchy = cv2.findContours(mask, cv2.RETR_CCOMP, cv2.CHAIN_APPROX_NONE)
-            for i, (_, _, child, parent) in enumerate(hierarchy[0]):
-                if parent != -1 or cv2.contourArea(contours[i]) < 4:
-                    continue
-                shape = primitive(contours[i], tolerance) if child == -1 else None
-                if shape:
-                    tag, attrs = shape
-                    add(root, tag, fill=fill, **attrs)
-                    continue
-                paths = [path_data(contours[i])]
-                while child != -1:
-                    paths.append(path_data(contours[child]))
-                    child = hierarchy[0][child][0]
-                add(root, "path", fill=fill, d=" ".join(filter(None, paths)), **{"fill-rule": "evenodd"})
-    return root
-
-
 def trace(image):
     pixels = np.array(image)
     visible = pixels[:, :, 3] >= 128
@@ -144,25 +91,37 @@ def trace(image):
     return root
 
 
+def precise(image):
+    """Precise Trace as SVG text: the AI outline geometry, named by colour and shape type."""
+    import outlines  # outlines imports primitive() from this module.
+    from scene import render_scene
+
+    measured = outlines.measure(image)
+    if not measured["flat"]:
+        print(f"Note: {round(measured['residual'] * 100)}% of this image is shading or gradient, which "
+              "Precise Trace flattens; --mode trace keeps more of it.", file=sys.stderr)
+    if not measured["outlines"]:
+        return f'<svg xmlns="{SVG}" viewBox="0 0 {image.width} {image.height}"/>\n'
+    scene, _ = outlines.assemble(measured, outlines.automatic_plan(measured), automatic=True)
+    return render_scene(scene)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("image", type=Path)
     parser.add_argument("output", type=Path)
-    parser.add_argument("--mode", choices=("trace", "smart", "assisted"), default="trace")
-    parser.add_argument("--colors", type=int, default=4, help="Smart palette size (1–16)")
-    parser.add_argument("--tolerance", type=float, default=1.0, help="Smart fitting tolerance in pixels")
+    parser.add_argument("--mode", choices=("trace", "precise", "assisted"), default="trace",
+                        help="precise fits smooth curves, circles, and ellipses to flat-colour artwork")
     parser.add_argument("--annotations", type=Path, help="Vision hints for assisted mode")
     args = parser.parse_args()
     if args.mode == "assisted" and args.annotations is None:
         parser.error("assisted mode requires --annotations")
-    if not 1 <= args.colors <= 16 or not 0 < args.tolerance <= 4:
-        parser.error("use 1–16 colors and a tolerance greater than 0 and at most 4 pixels")
     with Image.open(args.image) as source:
         image = source.convert("RGBA")
-    if args.mode == "smart":
-        root = smart(image, args.colors, args.tolerance)
-    else:
-        root = trace(image)
+    if args.mode == "precise":
+        args.output.write_text(precise(image), encoding="utf-8")
+        return
+    root = trace(image)
     if args.mode == "assisted" and len(root):
         from assisted import assist
 

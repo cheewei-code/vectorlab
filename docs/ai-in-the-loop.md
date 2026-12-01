@@ -55,9 +55,10 @@ Understanding, not measurement:
 - Future: deciding where shared line art splits between objects, and
   recognising intent (a perfect circle, parallel lines, real text).
 
-Without the model the geometry is the same but anonymous, as Standard Trace
-already shows. The model turns 26 unnamed paths into `face`, `left-hand`, and
-`tablet-screen`.
+Without the model the geometry is the same but anonymous: Precise Trace runs
+this exact pipeline with no AI and scores the same, naming parts only by
+colour and shape type (`fill-2d2c2c`, `circle-1`). The model turns those into
+`face`, `left-hand`, and `tablet-screen`.
 
 ## Rules for the next feature
 

@@ -46,7 +46,7 @@ def validate_connections(connections):
     for identifier, config in connections.items():
         if not isinstance(config, dict) or config.get("type") not in PROVIDERS:
             raise ValueError(f"{identifier}: unsupported connection type")
-        if identifier in {"trace", "smart"} or not identifier.isascii() or not identifier.replace("-", "").isalnum():
+        if identifier in {"trace", "precise", "smart"} or not identifier.isascii() or not identifier.replace("-", "").isalnum():
             raise ValueError(f"{identifier}: use letters, numbers and hyphens for connection IDs")
         if not isinstance(config.get("label"), str) or not config["label"].strip():
             raise ValueError(f"{identifier}: label is required")

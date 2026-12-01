@@ -9,16 +9,22 @@ Conversion runs offline. The commands below apply to macOS and Linux with Python
 python3.12 -m venv .venv
 .venv/bin/python -m pip install -r requirements.txt
 .venv/bin/python vectorlab.py input.png trace.svg
-.venv/bin/python vectorlab.py input.png smart.svg --mode smart --colors 2 --tolerance 1
+.venv/bin/python vectorlab.py input.png precise.svg --mode precise
 ```
 
-Both modes take PNG, JPEG and WebP. Smart mode accepts a palette size from 1 to 16
-and a fitting tolerance in source pixels. Begin around two colors for monochrome
-art and about one pixel for tolerance. Both modes binarize alpha at 50%.
-Smart mode quantizes visible colors, extracts contour hierarchies, and fits
-circles, rotated ellipses and rotated rounded rectangles to isolated contours.
-Its even-odd path fallback retains enclosed holes, uses line segments and cubic
-curves, and avoids smoothing across detected sharp turns. SVGs use a viewBox.
+Both modes take PNG, JPEG and WebP and binarize alpha at 50%. SVGs use a viewBox.
+
+- **Standard Trace** (`--mode trace`, the default) runs VTracer. It handles
+  shading, gradients and photos best, as many small filled paths.
+- **Precise Trace** (`--mode precise`) is the geometry engine behind the AI
+  outline connections, without the AI. It finds the flat colours (up to 16,
+  chosen automatically), traces each colour region at up to 4x for sub-pixel
+  edges, and fits real circles, ellipses and rounded rectangles, smooth cubic
+  curves, sharp corners and straight lines. Regions are stacked so neighbours
+  meet without seams. Parts are named automatically: one group per colour
+  (`fill-e63946`) holding `circle-1`, `ellipse-2`, `rect-3`, or `shape-4`.
+  It suits flat illustrations, icons and logos. When an image has shading or
+  gradients, it says so and suggests Standard Trace.
 
 ## Engine choice
 
@@ -37,56 +43,48 @@ Project references [VTracer](https://github.com/visioncortex/vtracer),
 ## Synthetic fixture
 
 [Input PNG](benchmarks/synthetic.png) · [Standard Trace](benchmarks/synthetic-trace.svg) ·
-[Smart Geometry](benchmarks/synthetic-smart.svg) · [Rendered comparison](benchmarks/synthetic-comparison.png)
+[Precise Trace](benchmarks/synthetic-precise.svg) · [Rendered comparison](benchmarks/synthetic-comparison.png)
 
-The comparison shows the input, Standard Trace and Smart Geometry from top to
+The comparison shows the input, Standard Trace and Precise Trace from top to
 bottom. This fixture exercises a transparent ring, sharp corners, rounded boxes,
 a divider, three dots and a rotated oval.
 
-| Measure | Standard Trace | Smart Geometry |
+| Measure | Standard Trace | Precise Trace |
 | --- | ---: | ---: |
-| SVG bytes | 25,104 | 3,859 |
-| Paths | 10 | 3 |
-| Editable primitives | 0 | 6 |
-| Cubic segments | 234 | 85 |
-| Alpha silhouette intersection over union | 99.57% | 97.70% |
+| SVG bytes | 25,104 | 2,085 |
+| Paths | 10 | 2 |
+| Editable primitives | 0 | 7 |
+| Cubic segments | 234 | 28 |
+| Alpha silhouette intersection over union | 98.67% | 99.80% |
 
-Both renders preserve the transparent exterior and ring hole. Smart Geometry
-gives the isolated oval a clean outline and uses real circles and rectangles.
-VTracer follows the ring and the multi-feature frame more closely. The Smart
-fallback introduces noticeable facets in the ring and slightly rounds the
-divider's ends. Alpha overlap measures silhouette fidelity only, so it does
-not measure color, corner placement or editability.
-
-The current fitter treats color regions independently. Adjacent fills can show
-seams, and partially occluded outlines, shared circle radii, stroke widths and
-individual arc segments are not reconstructed.
+Both renders preserve the transparent exterior and ring hole. Precise Trace
+exports the dots and ring as circles, the oval as a rotated ellipse, and the
+boxes and divider as rounded rectangles; Standard Trace leaves the oval's
+edge ragged. Silhouette overlap is measured on Chrome renders at source size.
 
 ## Benchmark 01
 
 [Original PNG](benchmarks/benchmark-01.png) ·
 [Standard Trace](benchmarks/benchmark-01-trace.svg) ·
-[Smart Geometry](benchmarks/benchmark-01-smart.svg) ·
+[Precise Trace](benchmarks/benchmark-01-precise.svg) ·
 [Rendered comparison](benchmarks/benchmark-01-comparison.png)
 
-The comparison shows the original, Standard Trace and Smart Geometry from
-left to right. Smart Geometry used two colors and the default one-pixel
-fitting tolerance.
+The comparison shows the original, Standard Trace and Precise Trace from left
+to right.
 
-| Measure | Standard Trace | Smart Geometry |
+| Measure | Standard Trace | Precise Trace |
 | --- | ---: | ---: |
-| SVG bytes | 179,956 | 41,682 |
+| SVG bytes | 179,956 | 16,893 |
 | Paths | 26 | 21 |
 | Editable primitives | 0 | 5 |
-| Cubic segments | 1,777 | 905 |
-| Alpha silhouette intersection over union | 99.67% | 97.74% |
+| Cubic segments | 1,777 | 267 |
+| Edge match / fine edges / pixel match | 100 / 98.9 / 94.0 | 100 / 100 / 98.4 |
 
-Smart Geometry exports the three browser buttons as circles and the two eyes
-as rotated ellipses. The button radii are fitted independently. The frame,
-divider and tablet remain in general paths. Standard Trace produces smoother
-connected outlines, particularly along the frame and sleeve. Smart Geometry
-reduces file size by about 77% and leaves small gaps between adjacent fills.
-Both renders preserve the transparent exterior.
+Precise Trace draws the same geometry as the AI outline connections, so it
+scores the same; it exports the three browser buttons as circles and the two
+eyes as ellipses, and is about a tenth of the size. It takes about a second.
+What it cannot do without AI is name things: an AI connection turns
+`fill-2d2c2c` and `shape-12` into `face` and `left-hand`.
 
 ## Vision-assisted experiment
 
@@ -182,7 +180,7 @@ After installing the Python requirements, start the app from the repository:
 Open `http://127.0.0.1:8765` in the browser on the same machine. Drop a PNG,
 JPEG, or WebP, choose a connection, and click **Generate SVG**. You can preview
 both images, zoom in, copy the SVG source, or download the file. Standard Trace
-and Smart Geometry are available offline from the start. Use `--port` if 8765 is
+and Precise Trace are available offline from the start. Use `--port` if 8765 is
 already in use.
 
 ### Navigate the previews
@@ -237,11 +235,12 @@ show whether a region is filled with the right color, which pixel match covers.
 
 ### Refine a selected area
 
-Refinement edits the scene that an AI connection returned. It is unavailable
-for Standard Trace, Smart Geometry, and the example output, because those are
-traced paths with no editable scene.
+Refinement edits a scene: the one Precise Trace or an AI connection returned.
+It is unavailable for Standard Trace and the example output, because those are
+traced paths with no editable scene. The edit itself always needs an AI
+connection, so after Precise Trace, choose an AI connection before refining.
 
-1. Generate an SVG with an AI connection.
+1. Generate an SVG with Precise Trace or an AI connection.
 2. Choose **Select area** and draw a closed outline around the problem on either
    preview. The outline appears on both previews and stays aligned while you
    navigate. **Clear selection** removes it. It is never part of the exported SVG.

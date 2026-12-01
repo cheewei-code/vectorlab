@@ -20,10 +20,11 @@ from providers import (REVIEW_TIMEOUT, ProviderError, generate_scene, label_part
 import outlines
 import refine
 from scene import remove_backgrounds, render_scene
-from vectorlab import smart, trace
+from vectorlab import trace
 
 ROOT = Path(__file__).resolve().parent
 MAX_UPLOAD = 16 * 1024 * 1024
+LOCAL = {"trace", "precise"}  # Connections that run offline, without connections.json.
 MAX_PIXELS = 8_000_000
 # A refinement carries the source file, a PNG render, and the scene as JSON.
 MAX_REFINE_BODY = 96 * 1024 * 1024
@@ -71,8 +72,8 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/connections":
             self.send_json(200, [
                 {"id": "trace", "label": "Standard Trace", "detail": "Local tracing", "refine": False, "review": 0},
-                {"id": "smart", "label": "Smart Geometry", "detail": "Local geometry fitting", "refine": False,
-                 "review": 0},
+                {"id": "precise", "label": "Precise Trace", "detail": "Local curve and shape fitting",
+                 "refine": False, "review": 0},
                 *({"id": identifier, "label": config["label"], "detail": "AI reconstruction",
                    "refine": supports_refine(config), "review": review_rounds(config)}
                   for identifier, config in self.server.connections.items()),
@@ -100,16 +101,19 @@ class Handler(BaseHTTPRequestHandler):
         if not 0 < length <= MAX_UPLOAD:
             self.send_json(413, {"error": "Choose an image up to 16 MB."})
             return
+        # Read the upload before any other rejection so the client receives the
+        # error instead of a reset connection.
+        data = self.rfile.read(length)
         connection = parse_qs(target.query).get("connection", [""])[0]
         config = self.server.connections.get(connection)
-        if connection not in {"trace", "smart"} and config is None:
+        if connection not in LOCAL and config is None:
             self.send_json(400, {"error": "Choose a configured connection."})
             return
         if not self.server.slots.acquire(blocking=False):
             self.send_json(429, {"error": "VectorLab is busy. Try again shortly."})
             return
         try:
-            self.generate(connection, config, self.rfile.read(length))
+            self.generate(connection, config, data)
         finally:
             self.server.slots.release()
 
@@ -127,9 +131,18 @@ class Handler(BaseHTTPRequestHandler):
         model = None
         notes = []
         try:
-            if connection in {"trace", "smart"}:
-                root = trace(image) if connection == "trace" else smart(image, 4, 1.0)
-                svg = ET.tostring(root, encoding="unicode") + "\n"
+            if connection == "trace":
+                svg = ET.tostring(trace(image), encoding="unicode") + "\n"
+            elif connection == "precise":
+                # The same geometry as the AI outline path, named by colour and shape type.
+                measured = outlines.measure(image)
+                notes = flatness_notes(measured)
+                if measured["outlines"]:
+                    scene, _ = outlines.assemble(measured, outlines.automatic_plan(measured), automatic=True)
+                    svg = render_scene(scene)
+                else:
+                    width, height = image.size
+                    svg = f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {width} {height}"/>\n'
             else:
                 normalized = BytesIO()
                 image.save(normalized, "PNG")
@@ -142,6 +155,7 @@ class Handler(BaseHTTPRequestHandler):
                                               outlines.label_listing(measured))
                     try:
                         scene, notes = outlines.assemble(measured, plan, plan.get("title"))
+                        notes += flatness_notes(measured)
                     except ValueError as error:
                         raise ProviderError(f"The agent's part names could not be used: {error}") from error
                 else:
@@ -256,6 +270,15 @@ class Handler(BaseHTTPRequestHandler):
             return
         self.send_json(200, {"svg": svg, "scene": revised, "changes": refine.scene_changes(scene, revised),
                              "notes": notes, "model": model})
+
+
+def flatness_notes(measured):
+    """Warn when traced outlines flatten shading, gradients, or photographic texture."""
+    if measured["flat"]:
+        return []
+    share = max(1, round(measured["residual"] * 100))
+    return [f"This image has shading or gradients ({share}% of it matches none of the "
+            f"{len(measured['colors'])} flat colours), so they are flattened. Standard Trace keeps more of that detail."]
 
 
 def clean_background(scene, image):
