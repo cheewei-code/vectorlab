@@ -49,6 +49,8 @@ python3.12 -m venv .venv
 
 ## How AI generation works (keep these invariants)
 
+Read [docs/ai-in-the-loop.md](docs/ai-in-the-loop.md) before adding any AI feature: the model decides (names, groups, intent), code executes (measurement and geometry).
+
 1. **Codex and Claude share the measured-geometry generation path.** Codex
    defaults to `outlines: true`, names regions with `label_prompt`, and uses
    `outlines.assemble`, just like Claude. `outlines: false` retains the original

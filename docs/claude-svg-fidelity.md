@@ -141,6 +141,9 @@ geometry is identical, so this only affects names.
 
 ## Lessons
 
+The reusable version of these lessons is in [ai-in-the-loop.md](ai-in-the-loop.md).
+
+
 - Measure, then look. Every fix after the first came from zooming into renders
   that already scored well.
 - Use a model for what it is good at. Claude names objects and structures a
