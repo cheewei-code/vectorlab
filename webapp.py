@@ -33,6 +33,7 @@ STATIC = {
     "/": ("web/index.html", "text/html; charset=utf-8"),
     "/style.css": ("web/style.css", "text/css; charset=utf-8"),
     "/app.js": ("web/app.js", "text/javascript; charset=utf-8"),
+    "/chevron.svg": ("web/chevron.svg", "image/svg+xml"),
     "/example.png": ("benchmarks/benchmark-01.png", "image/png"),
     "/example.svg": ("benchmarks/benchmark-01-trace.svg", "image/svg+xml"),
 }

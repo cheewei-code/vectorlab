@@ -38,7 +38,20 @@ h2 { margin: 0 0 12px; font-size: .98rem; }
 .filename { font-size: .82rem; overflow-wrap: anywhere; margin: 11px 0 5px; font-weight: 600; }
 .text-button { border: 0; padding: 2px 0; background: transparent; color: var(--blue); font-size: .81rem; text-align: left; }
 .text-button:hover { text-decoration: underline; }
-select { width: 100%; padding: 9px 10px; color: var(--ink); background: white; border: 1px solid #bfc9dc; border-radius: 7px; }
+/* A custom chevron with room to breathe, instead of the browser's arrow. It is
+   a served file because the page's CSP does not allow data: images. */
+select {
+  width: 100%;
+  padding: 9px 40px 9px 12px;
+  color: var(--ink);
+  background: white url("/chevron.svg") no-repeat right 14px center / 16px 16px;
+  border: 1px solid #bfc9dc;
+  border-radius: 7px;
+  appearance: none;
+  -webkit-appearance: none;
+  cursor: pointer;
+}
+select:hover:enabled { border-color: #93a1bb; }
 .hint, #status { font-size: .81rem; line-height: 1.45; color: var(--muted); margin: 8px 0 0; }
 #status:empty { display: none; }
 #status[data-error] { color: #a32635; }
@@ -51,7 +64,9 @@ select { width: 100%; padding: 9px 10px; color: var(--ink); background: white; b
 .preview-tools { display: flex; flex-wrap: wrap; justify-content: flex-end; align-items: center; gap: 8px; }
 .zoom, .segmented { display: flex; align-items: stretch; border: 1px solid var(--line); border-radius: 6px; background: white; }
 .zoom button, .segmented button { min-width: 32px; padding: 4px 9px; background: white; border: none; color: var(--ink); border-radius: 5px; font-size: .82rem; }
-.zoom > * + *, .segmented button + button { border-left: 1px solid var(--line); }
+/* − 100% + read as one stepper; only Fit, a separate action, is divided off. */
+#zoom-fit, .segmented button + button { border-left: 1px solid var(--line); }
+#zoom-fit { border-radius: 0 5px 5px 0; }
 .zoom button:hover:enabled, .segmented button:hover:enabled { background: #edf1fc; }
 .segmented button[aria-pressed="true"] { background: var(--blue); color: white; font-weight: 650; }
 .segmented button[aria-pressed="true"]:hover:enabled { background: #203fb0; }
