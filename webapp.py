@@ -71,11 +71,13 @@ class Handler(BaseHTTPRequestHandler):
         path = urlsplit(self.path).path
         if path == "/api/connections":
             self.send_json(200, [
-                {"id": "trace", "label": "Standard Trace", "detail": "Local tracing", "refine": False, "review": 0},
+                {"id": "trace", "label": "Standard Trace", "detail": "Local tracing", "refine": False, "review": 0,
+                 "description": TRACE_DESCRIPTION},
                 {"id": "precise", "label": "Precise Trace", "detail": "Local curve and shape fitting",
-                 "refine": False, "review": 0},
+                 "refine": False, "review": 0, "description": PRECISE_DESCRIPTION},
                 *({"id": identifier, "label": config["label"], "detail": "AI reconstruction",
-                   "refine": supports_refine(config), "review": review_rounds(config)}
+                   "refine": supports_refine(config), "review": review_rounds(config),
+                   "description": describe_connection(config)}
                   for identifier, config in self.server.connections.items()),
             ])
         elif path in STATIC:
@@ -270,6 +272,30 @@ class Handler(BaseHTTPRequestHandler):
             return
         self.send_json(200, {"svg": svg, "scene": revised, "changes": refine.scene_changes(scene, revised),
                              "notes": notes, "model": model})
+
+
+TRACE_DESCRIPTION = ("Best for photos, shading, and gradients. Follows every colour change with many small "
+                     "paths. Runs on this device. The result can't be refined.")
+PRECISE_DESCRIPTION = ("Best for flat illustrations, icons, and logos. Smooth curves and real circles and "
+                       "ellipses, with parts named by colour. Runs on this device. Refine the result with an "
+                       "AI connection.")
+
+
+def describe_connection(config):
+    """What the dropdown says about an AI connection, from its settings in connections.json."""
+    if "description" in config:
+        return config["description"]
+    if uses_outlines(config):
+        text = (f"Best for flat illustrations. Sends your image to {config['label']}. VectorLab draws the "
+                "shapes as Precise Trace does, and the AI names the parts (face, left hand).")
+    else:
+        text = (f"Sends your image to {config['label']}, which draws the whole scene itself. "
+                "Less exact than traced outlines.")
+    rounds = review_rounds(config)
+    if rounds:
+        text += f" Then checks its result against the original up to {rounds}×."
+    text += " Can refine selected areas." if supports_refine(config) else " Can't refine selected areas."
+    return text
 
 
 def flatness_notes(measured):

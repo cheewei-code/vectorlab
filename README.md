@@ -180,7 +180,8 @@ After installing the Python requirements, start the app from the repository:
 Open `http://127.0.0.1:8765` in the browser on the same machine. Drop a PNG,
 JPEG, or WebP, choose a connection, and click **Generate SVG**. You can preview
 both images, zoom in, copy the SVG source, or download the file. Standard Trace
-and Precise Trace are available offline from the start. Use `--port` if 8765 is
+and Precise Trace are available offline from the start. The line under the
+dropdown says what the selected option is best for and whether it can refine. Use `--port` if 8765 is
 already in use.
 
 ### Navigate the previews
@@ -383,7 +384,7 @@ cp connections.example.json connections.json
 values out of it: `key_env` names a variable in the shell that runs VectorLab.
 
 Every entry is keyed by a connection ID (letters, numbers, and hyphens) and has
-a `label` and a `type`:
+a `label` and a `type`. Any entry may also have a `description`:
 
 | Type | For | Required | Optional |
 |---|---|---|---|
@@ -394,6 +395,9 @@ a `label` and a `type`:
 
 Options:
 
+- `description`: the text shown under the Connection dropdown when this
+  connection is selected. Without it, VectorLab describes the connection from
+  its settings: whether it uses traced outlines, self-review, and refinement.
 - `model`: the model to use. For a command it is passed to the bridge in the
   request; the Claude Code bridge passes it to `claude --model`.
 - `refine`: a command bridge reads every image in `images`, so it can refine

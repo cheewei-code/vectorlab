@@ -50,6 +50,9 @@ def validate_connections(connections):
             raise ValueError(f"{identifier}: use letters, numbers and hyphens for connection IDs")
         if not isinstance(config.get("label"), str) or not config["label"].strip():
             raise ValueError(f"{identifier}: label is required")
+        if "description" in config and (not isinstance(config["description"], str)
+                                        or not config["description"].strip()):
+            raise ValueError(f"{identifier}: description must be non-empty text")
         review = config.get("review", 0)
         if "review" in config and (config["type"] not in {"anthropic", "command"} or isinstance(review, bool)
                                    or not isinstance(review, int) or not 0 <= review <= MAX_REVIEW_ROUNDS):

@@ -437,11 +437,9 @@ async function loadSample() {
 function describeConnection() {
   const mode = modes.get(connection.value);
   if (!mode) return;
-  const note = mode.detail === AI
-    ? "The selected connection receives your image to create an editable scene."
-      + (mode.refine ? "" : " It can't refine selected areas.")
-    : "Runs on this device.";
-  el("connection-note").textContent = note;
+  // The server describes each option, since only it knows a connection's settings.
+  el("connection-note").textContent = mode.description || (mode.detail === AI
+    ? "Sends your image to this connection to create an editable scene." : "Runs on this device.");
 }
 
 async function generate() {
