@@ -38,6 +38,17 @@ MIN_LINE = 10           # Shortest straight stretch, in source pixels, written a
 LINE_TOLERANCE = 0.6    # Largest distance, in source pixels, from a straight stretch to its line.
 LINE_BEND = 3           # Largest change of direction, in degrees, along a straight stretch.
 
+# Geometry 2 (opt-in per connection with "geometry": 2).
+SOLID_RANGE = 3         # Largest channel spread within a 3x3 patch that still counts as one solid colour.
+SOLID_JOIN = 4          # Solid colours this close (per channel) are one colour: encoder noise, not design.
+MIN_PATCH = 100         # Solid pixels of one colour connected in a patch this large are design, not grain.
+COHERENT = 0.5          # Share of a colour's solid pixels that must lie in such patches.
+SOLID_SHARE = 0.5       # Below this share of solid opaque pixels the image is not flat; use the histogram palette.
+MIN_SOLID = 100         # Fewest solid source pixels that make a colour.
+MIN_SOLID_SHARE = 0.00002  # ...or this share of the opaque area, whichever is larger.
+MAX_SOLID_COLORS = 32
+UNDERLAP = 1.5          # Source pixels each region extends under the regions painted after it.
+
 
 def hex_color(rgb):
     return "#" + "".join(f"{int(round(value)):02x}" for value in rgb)
@@ -125,6 +136,96 @@ def antialiasing_bands(colors, nearest, opaque):
     return flags
 
 
+def solid_palette(rgba, opaque, count):
+    """Geometry 2: every colour that fills a solid patch, however small or close to another.
+
+    A pixel is solid when its 3x3 neighbourhood is opaque and one colour
+    within SOLID_RANGE. Antialiasing and blends never form such patches, so
+    small flat details (a neck shadow, 0.03% of the picture) and light colours
+    a few levels apart (two greys of a shelf) become their own colours instead
+    of folding into a neighbour. Returns None for noisy or shaded images, where
+    few pixels are solid; the histogram palette handles those.
+    """
+    rgb = rgba[:, :, :3]
+    kernel = np.ones((3, 3), np.uint8)
+    spread = np.zeros(opaque.shape, np.int16)
+    for channel in range(3):
+        values = np.ascontiguousarray(rgb[:, :, channel])
+        spread = np.maximum(spread, cv2.dilate(values, kernel).astype(np.int16) - cv2.erode(values, kernel))
+    full = rgba[:, :, 3] >= 250
+    solid = full & (cv2.erode(full.astype(np.uint8), kernel) > 0) & (spread <= SOLID_RANGE)
+    if solid.sum() < SOLID_SHARE * count:
+        return None
+    pixels = rgb[solid].astype(np.int32)
+    keys = (pixels[:, 0] << 16) | (pixels[:, 1] << 8) | pixels[:, 2]
+    values, counts = np.unique(keys, return_counts=True)
+    exact = np.stack([(values >> 16) & 255, (values >> 8) & 255, values & 255], 1).astype(np.float32)
+    minimum = max(MIN_SOLID, MIN_SOLID_SHARE * count)
+    taken = np.zeros(len(values), bool)
+    cluster = np.full(len(values), -1, np.int32)
+    candidates = []
+    for index in np.argsort(-counts):
+        if counts[index] < minimum / 4 or len(candidates) >= 4 * MAX_SOLID_COLORS:
+            break
+        if taken[index]:
+            continue
+        near = ~taken & (np.abs(exact - exact[index]).max(1) <= SOLID_JOIN)
+        taken |= near
+        cluster[near] = len(candidates)
+        weights = counts[near].astype(np.float64)
+        candidates.append((weights.sum(), (exact[near] * weights[:, None]).sum(0) / weights.sum()))
+    # A design colour fills coherent patches; grain and shading only form scattered specks.
+    member = np.full(opaque.shape, -1, np.int32)
+    member[solid] = cluster[np.searchsorted(values, keys)]
+    chosen = []
+    for number, (total, color) in enumerate(candidates):
+        if total < minimum:
+            continue
+        found, _, stats, _ = cv2.connectedComponentsWithStats((member == number).astype(np.uint8), connectivity=8)
+        areas = stats[1:, cv2.CC_STAT_AREA]
+        coherent = areas[areas >= MIN_PATCH].sum()
+        if coherent >= minimum and coherent >= COHERENT * total:
+            chosen.append((total, color))
+        if len(chosen) >= MAX_SOLID_COLORS:
+            break
+    if not chosen:
+        return None
+    return np.array([color for _, color in sorted(chosen, key=lambda item: -item[0])], np.float32)
+
+
+def palette_v2(rgba, pixels, count, opaque):
+    """Geometry 2 palette: solid colours, plus histogram colours only thin features use.
+
+    Thin lines can be a colour that never forms a solid patch (a slanted
+    three-pixel chair leg); the histogram palette still finds those, and any
+    of its colours that is clearly none of the solid colours (over
+    CLEAR_COLOR away) is added unless it is an antialiasing band.
+    """
+    solid = solid_palette(rgba, opaque, count)
+    if solid is None:
+        return palette(pixels, count, opaque)
+    extra = [color for color in palette(pixels, count, opaque)[0]
+             if np.abs(solid - color).max(1).min() > CLEAR_COLOR]
+    colors = np.concatenate([solid, np.array(extra, np.float32).reshape(-1, 3)])
+    nearest = nearest_color(pixels, colors)
+    if extra:
+        bands = antialiasing_bands(colors, nearest, opaque)
+        bands[:len(solid)] = False
+        colors = colors[~bands]
+        nearest = nearest_color(pixels, colors)
+    shares = np.bincount(nearest, minlength=len(colors)) / count
+    return colors, shares
+
+
+def nearest_color(pixels, colors):
+    """Index of the nearest palette colour for each pixel, in chunks to bound memory."""
+    result = np.empty(len(pixels), np.int64)
+    for start in range(0, len(pixels), 1_000_000):
+        chunk = pixels[start:start + 1_000_000]
+        result[start:start + len(chunk)] = np.argmin(((chunk[:, None, :] - colors[None, :, :]) ** 2).sum(-1), axis=1)
+    return result
+
+
 def off_palette(pixels, colors, opaque):
     """Share of opaque pixels, away from colour edges, that no palette colour matches.
 
@@ -172,6 +273,58 @@ def clear_colors(rgb, colors):
     clear[unclear] = blend > own[unclear]
     height, width = rgb.shape[:2]
     return nearest.reshape(height, width), clear.reshape(height, width)
+
+
+def merge_slivers(labels, colors, factor):
+    """Geometry 2: give antialiasing slivers and specks to the colours around them.
+
+    With many close colours (a grey ramp, a brown between skin and hair), the
+    blend across an edge passes through a third palette colour and labels as
+    a sliver of it, at most a source pixel wide. Such slivers are too small to
+    trace, and dropping them leaves an empty seam that no region owns. A thin
+    component whose colour lies on the blend between its two neighbours, and
+    any component under MIN_AREA, is relabelled with the nearest other colour.
+    Thin components that are no blend of their neighbours are real lines and stay.
+    """
+    core_kernel = np.ones((factor + 1, factor + 1), np.uint8)
+    ring_kernel = np.ones((3, 3), np.uint8)
+    merge = np.zeros(labels.shape, bool)
+    for index, color in enumerate(colors):
+        mask = (labels == index).astype(np.uint8)
+        if not mask.any():
+            continue
+        found, components, stats, _ = cv2.connectedComponentsWithStats(mask, connectivity=8)
+        has_core = np.zeros(found, bool)
+        has_core[np.unique(components[cv2.erode(mask, core_kernel) > 0])] = True
+        small = stats[:, cv2.CC_STAT_AREA] < MIN_AREA * factor * factor
+        for number in np.flatnonzero(~has_core | small):
+            if number == 0:
+                continue
+            x, y, w, h = stats[number, :4]
+            x0, y0 = max(0, x - 1), max(0, y - 1)
+            x1, y1 = min(labels.shape[1], x + w + 1), min(labels.shape[0], y + h + 1)
+            own = components[y0:y1, x0:x1] == number
+            if not small[number]:
+                ring = cv2.dilate(own.astype(np.uint8), ring_kernel).astype(bool) & ~own
+                around = labels[y0:y1, x0:x1][ring]
+                around = around[around >= 0]
+                values, counts = np.unique(around, return_counts=True)
+                if len(values) < 2:
+                    continue  # A line inside one colour: real line work.
+                first, second = values[np.argsort(-counts)[:2]]
+                a, b = colors[first], colors[second]
+                span = a - b
+                t = float(np.clip((color - b) @ span / max(float(span @ span), 1e-6), 0, 1))
+                if not (0.05 < t < 0.95 and np.abs(color - (b + t * span)).max() <= SAME_COLOR):
+                    continue
+            merge[y0:y1, x0:x1] |= own
+    if merge.any():
+        keep = (labels >= 0) & ~merge
+        _, nearest = cv2.distanceTransformWithLabels((~keep).astype(np.uint8), cv2.DIST_L2, 3,
+                                                     labelType=cv2.DIST_LABEL_PIXEL)
+        source = labels[keep]  # DIST_LABEL_PIXEL numbers zero pixels in row-major order from 1.
+        labels[merge] = source[nearest[merge] - 1]
+    return labels
 
 
 def upscaled_labels(rgba, colors):
@@ -486,8 +639,12 @@ def shape_of(contour):
 
 # ---------- Measurement ----------
 
-def measure(image):
+def measure(image, geometry=1):
     """Trace the colour regions of an RGBA image.
+
+    `geometry` 2 uses the solid-colour palette and makes `assemble` extend
+    each region under the regions painted after it, so neighbours never leave
+    a seam. Geometry 1 is the original engine, kept for other connections.
 
     Returns {"colors", "outlines", "transparent", "tolerance", "size",
     "residual", "flat", "alpha"}; "flat" is False for shading, gradients, and
@@ -500,13 +657,18 @@ def measure(image):
     opaque = rgba[:, :, 3] >= 128
     count = int(opaque.sum())
     result = {"colors": [], "outlines": [], "transparent": True, "tolerance": TOLERANCES[0],
-              "size": (width, height), "residual": 0.0, "flat": True}
+              "size": (width, height), "residual": 0.0, "flat": True, "geometry": geometry}
     if not count:
         return result
     pixels = rgba[:, :, :3][opaque].astype(np.float32)
-    colors, shares = palette(pixels, count, opaque)
+    if geometry >= 2:
+        colors, shares = palette_v2(rgba, pixels, count, opaque)
+    else:
+        colors, shares = palette(pixels, count, opaque)
     residual = off_palette(pixels, colors, opaque)
     labels, factor = upscaled_labels(rgba, colors)
+    if geometry >= 2:
+        labels = merge_slivers(labels, colors, factor)
     order = np.argsort(-shares)
 
     found = []
@@ -516,6 +678,8 @@ def measure(image):
         for position, contour in enumerate(contours):
             # Upscaled pixel centres back to source pixels.
             points = (contour.reshape(-1, 2).astype(np.float64) + 0.5) / factor
+            if geometry >= 2:
+                points = to_border(points, width, height, factor)
             area = cv2.contourArea(points.astype(np.float32))
             if area < MIN_AREA:
                 continue
@@ -542,7 +706,24 @@ def measure(image):
         transparent=bool((rgba[:, :, 3] < 128).mean() >= 0.01), tolerance=tolerance,
         residual=residual, flat=residual <= FLAT_RESIDUAL)
     result["alpha"] = rgba[:, :, 3]
+    result["factor"] = factor
     return result
+
+
+def to_border(points, width, height, factor):
+    """Geometry 2: move contour points on the outermost traced pixels onto the canvas edge.
+
+    Contours run through pixel centres, so a region reaching the edge of the
+    picture would otherwise stop half a traced pixel short and leave a strip
+    of background along the border.
+    """
+    edge = 0.5 / factor + 1e-6
+    points = points.copy()
+    points[points[:, 0] <= edge, 0] = 0
+    points[points[:, 1] <= edge, 1] = 0
+    points[points[:, 0] >= width - edge, 0] = width
+    points[points[:, 1] >= height - edge, 1] = height
+    return points
 
 
 def region_masks(measured):
@@ -751,8 +932,10 @@ def assemble(measured, plan, title=None, automatic=False):
 
     nodes = {}
     covered = {}  # region id -> holes painted over by later regions
+    transparent_holes = {}  # region id -> holes that show the transparent background
     for region in regions:
         kept = [hole for hole in holes.get(region["id"], []) if transparent_inside(hole["contour"], measured["alpha"])]
+        transparent_holes[region["id"]] = kept
         covered[region["id"]] = [hole for hole in holes.get(region["id"], []) if hole not in kept]
         shape = None if kept else shape_of(region["contour"])
         style = {"fill": region["color"]}
@@ -826,6 +1009,15 @@ def assemble(measured, plan, title=None, automatic=False):
         if not automatic:
             notes.append("Some parts overlap each other in both directions, so they are split into several groups.")
 
+    if measured.get("geometry", 1) >= 2:
+        order = [key for _, members in sequence for key in members]
+        for key, contour in underlaps(measured, order, outlines, transparent_holes).items():
+            data = " ".join([fit_closed(contour), *(fit_closed(hole["contour"]) for hole in transparent_holes[key])])
+            style = dict(nodes[key]["style"])
+            if transparent_holes[key]:
+                style["fill-rule"] = "evenodd"
+            nodes[key] = {"style": style, "geometry": {"type": "path", "d": data}}
+
     used = set()
     counts = {}
     layers = []
@@ -849,6 +1041,55 @@ def assemble(measured, plan, title=None, automatic=False):
     if isinstance(title, str) and title.strip():
         scene["title"] = title.strip()[:200]
     return scene, notes
+
+
+def underlaps(measured, order, outlines, transparent_holes):
+    """Geometry 2: each region's outline extended UNDERLAP pixels under the regions painted after it.
+
+    Neighbouring regions are traced separately, so their edges sit a fraction
+    of a pixel apart, and even edges that coincide exactly show a hairline in
+    browsers, which antialias each shape on its own. Extending the lower
+    region under the upper one closes both: the visible edge is always the
+    upper region's exact traced edge. Edges against earlier regions and
+    against transparency do not move. Returns {region id: new contour} for
+    the regions that changed, in source pixels.
+    """
+    factor = measured["factor"]
+    width, height = measured["size"]
+    reach = max(1, round(UNDERLAP * factor))
+    disk = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * reach + 1, 2 * reach + 1))
+    inner = np.ones((3, 3), np.uint8)
+
+    def upscaled(contour):
+        return np.round(contour * factor - 0.5).astype(np.int32).reshape(-1, 1, 2)
+
+    # Which region is painted on top at each upscaled pixel (-1 where nothing or a transparent hole).
+    top = np.full((height * factor, width * factor), -1, np.int16)
+    for position, key in enumerate(order):
+        cv2.fillPoly(top, [upscaled(outlines[key]["contour"])], position)
+        for hole in transparent_holes[key]:
+            cv2.fillPoly(top, [upscaled(hole["contour"])], -1)
+
+    changed = {}
+    for position, key in enumerate(order):
+        points = upscaled(outlines[key]["contour"])
+        x0, y0 = points.reshape(-1, 2).min(0) - reach - 2
+        x1, y1 = points.reshape(-1, 2).max(0) + reach + 3
+        x0, y0 = max(0, x0), max(0, y0)
+        x1, y1 = min(top.shape[1], x1), min(top.shape[0], y1)
+        own = np.zeros((y1 - y0, x1 - x0), np.uint8)
+        cv2.fillPoly(own, [points - np.array([x0, y0], np.int32)], 1)
+        later = (top[y0:y1, x0:x1] > position).astype(np.uint8)
+        # Stay one step back from the far side of a thin upper region, so the
+        # fitted curve cannot show beyond it.
+        later &= cv2.erode(later | own, inner)
+        grow = cv2.dilate(own, disk) & later & (1 - own)
+        if not grow.any():
+            continue
+        contours, _ = cv2.findContours(own | grow, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
+        contour = max(contours, key=cv2.contourArea).reshape(-1, 2).astype(np.float64)
+        changed[key] = (contour + np.array([x0, y0]) + 0.5) / factor
+    return changed
 
 
 def plan_text(plan):

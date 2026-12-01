@@ -14,7 +14,7 @@ import xml.etree.ElementTree as ET
 from jsonschema import ValidationError
 from PIL import Image, ImageOps, UnidentifiedImageError
 
-from providers import (REVIEW_TIMEOUT, ProviderError, generate_scene, label_parts, load_connections,
+from providers import (REVIEW_TIMEOUT, ProviderError, generate_scene, geometry_version, label_parts, load_connections,
                        refine_prompt, refine_scene, review_prompt, review_rounds, review_scene,
                        supports_refine, uses_outlines)
 import outlines
@@ -150,7 +150,7 @@ class Handler(BaseHTTPRequestHandler):
                 image.save(normalized, "PNG")
                 if uses_outlines(config):
                     # VectorLab traces and fits the geometry; the model only names the parts.
-                    measured = outlines.measure(image)
+                    measured = outlines.measure(image, geometry_version(config))
                     marked = BytesIO()
                     outlines.mark_image(image, measured).save(marked, "PNG")
                     plan, model = label_parts(config, normalized.getvalue(), marked.getvalue(), *image.size,
@@ -246,7 +246,7 @@ class Handler(BaseHTTPRequestHandler):
             self.send_json(400, {"error": str(error) or "Invalid refinement request."})
             return
 
-        measured = outlines.measure(source) if uses_outlines(config) else None
+        measured = outlines.measure(source, geometry_version(config)) if uses_outlines(config) else None
         try:
             if review:
                 images, layout = refine.prepare_review(source, render, regions)

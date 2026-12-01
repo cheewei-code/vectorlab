@@ -21,6 +21,7 @@ MAX_REVIEW_ROUNDS = 2
 # Sent as "reasoning_effort" to OpenAI-compatible servers. On Ollama, "none"
 # turns off the thinking phase of reasoning models such as Qwen.
 REASONING_EFFORTS = ("none", "low", "medium", "high")
+GEOMETRIES = (1, 2)  # Outline engine versions; see geometry_version.
 
 
 class ProviderError(Exception):
@@ -60,6 +61,8 @@ def validate_connections(connections):
                              "on an anthropic or command connection")
         if "outlines" in config and not isinstance(config["outlines"], bool):
             raise ValueError(f"{identifier}: outlines must be true or false")
+        if "geometry" in config and (isinstance(config["geometry"], bool) or config["geometry"] not in GEOMETRIES):
+            raise ValueError(f"{identifier}: geometry must be {' or '.join(map(str, GEOMETRIES))}")
         if "reasoning_effort" in config and (config["type"] != "openai-compatible"
                                              or config["reasoning_effort"] not in REASONING_EFFORTS):
             raise ValueError(f"{identifier}: reasoning_effort must be one of {', '.join(REASONING_EFFORTS)}, "
@@ -218,6 +221,15 @@ TRACED REGIONS
 def uses_outlines(config):
     """Use measured geometry by default for Codex and Claude API; other connections opt in."""
     return config.get("outlines", config["type"] in {"codex", "anthropic"})
+
+
+def geometry_version(config):
+    """Outline engine version for a connection: 2 is opt-in while it is proven on Claude first.
+
+    Version 2 keeps every solid colour of the source (small details, close
+    greys) and overlaps neighbouring regions so no seams show between them.
+    """
+    return config.get("geometry", 1)
 
 
 def review_rounds(config):

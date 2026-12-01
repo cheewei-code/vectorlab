@@ -388,10 +388,10 @@ a `label` and a `type`. Any entry may also have a `description`:
 
 | Type | For | Required | Optional |
 |---|---|---|---|
-| `command` | A trusted local bridge, such as the Claude Code bridge | `command` (argument list) | `model`, `refine`, `outlines`, `review` |
-| `anthropic` | The Claude API with an API key | `url`, `model`, `key_env` | `outlines` (default on), `review` (default 2) |
-| `codex` | The signed-in Codex CLI | | `model`, `outlines` (default on) |
-| `openai-compatible` | Ollama, LM Studio, OpenAI, and similar | `url`, `model` | `key_env`, `outlines`, `reasoning_effort` |
+| `command` | A trusted local bridge, such as the Claude Code bridge | `command` (argument list) | `model`, `refine`, `outlines`, `geometry`, `review` |
+| `anthropic` | The Claude API with an API key | `url`, `model`, `key_env` | `outlines` (default on), `geometry`, `review` (default 2) |
+| `codex` | The signed-in Codex CLI | | `model`, `outlines` (default on), `geometry` |
+| `openai-compatible` | Ollama, LM Studio, OpenAI, and similar | `url`, `model` | `key_env`, `outlines`, `geometry`, `reasoning_effort` |
 
 Options:
 
@@ -405,6 +405,13 @@ Options:
 - `outlines`: VectorLab traces the image and fits the geometry, and the model
   only names the parts. See [Traced outlines](#traced-outlines-the-model-names-vectorlab-draws).
   On by default for `anthropic` and `codex`; `false` turns it off.
+- `geometry`: the outline engine version, `1` (default) or `2`. Version 2
+  keeps every solid colour of the source, including small details and greys a
+  few levels apart, gives antialiasing slivers to the colours around them, and
+  extends each region 1.5 px under the regions painted on top of it, so no
+  hairline seams show between neighbouring colours. It is on for the Claude
+  connections in the example while it is proven there; Precise Trace and the
+  other connections stay on version 1.
 - `reasoning_effort`: `none`, `low`, `medium`, or `high`, sent to an
   OpenAI-compatible server. On Ollama, `none` turns off the thinking phase of
   reasoning models such as Qwen; `low` did not shorten it in our tests.

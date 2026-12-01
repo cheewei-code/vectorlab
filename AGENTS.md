@@ -73,6 +73,17 @@ Read [docs/ai-in-the-loop.md](docs/ai-in-the-loop.md) before adding any AI featu
    px matches turning over 8 px; straight stretches (10 px or more, within 0.6
    px, bending 3 degrees or less) become lines; thin blend colours are
    antialiasing bands and are dropped.
+   **Geometry 2** (opt-in per connection with `"geometry": 2`; on for the
+   Claude connections while it is proven there) changes three things:
+   the palette is every colour that fills coherent solid 3x3 patches (so a
+   0.03% neck shadow and greys 10 apart survive), plus histogram colours
+   over 12 from all of them for thin lines; thin slivers whose colour is a
+   blend of their two neighbours, and specks, are relabelled to the nearest
+   colour instead of being dropped as noise (dropping them left seams); and
+   `assemble` re-traces each region 1.5 px under the regions painted after
+   it (`underlaps`), so neighbours overlap and no seam shows, while every
+   visible edge stays the upper region's exact edge. Version 1 output must
+   stay byte-for-byte unchanged.
 4. **Paint order comes from containment, not from the model.** Regions are
    drawn over the holes other regions fill (no hairline seams); holes that
    show transparency stay holes.

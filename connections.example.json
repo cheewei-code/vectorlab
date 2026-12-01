@@ -6,6 +6,7 @@
     "model": "claude-opus-5-5",
     "refine": true,
     "outlines": true,
+    "geometry": 2,
     "review": 2
   },
   "claude-api": {
@@ -13,7 +14,8 @@
     "type": "anthropic",
     "url": "https://api.anthropic.com/v1/messages",
     "model": "claude-opus-5-5",
-    "key_env": "ANTHROPIC_API_KEY"
+    "key_env": "ANTHROPIC_API_KEY",
+    "geometry": 2
   },
   "codex": {
     "label": "Codex",
