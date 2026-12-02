@@ -73,6 +73,9 @@ TIDY_SNAP_DEVIATION = 1.25  # A snapped line must stay this close to its traced 
 TIDY_JOIN = 3.0         # Lines whose ends are this close meet at their exact intersection.
 TIDY_TURN = 1.5         # Most a straight stretch may turn end to end, in degrees: more is a gentle arc.
 TIDY_FILLET = 20        # Curves this short between two unjoined lines are one rounded corner.
+TIDY_STRAIGHT = 2.0     # Degrees within which a fitted curve piece is written as a line.
+TIDY_SMOOTHING = 2.0    # Gaussian sigma, in source pixels, for curves between lines.
+TIDY_FIT_ERROR = 0.75   # Largest distance from a curve between lines to its smoothed points.
 TIDY_END = 0.35         # A line end whose points stray this far from the line is curving away; it is trimmed.
 HIDDEN_MIN_POINTS = 40  # Fewest visible outline points that can show a partly covered shape.
 HIDDEN_MIN_VISIBLE = 0.25  # Least share of a partly covered outline that must be visible.
@@ -626,7 +629,7 @@ def unit(vector):
     return vector / length if length > 1e-9 else np.array([1.0, 0.0])
 
 
-def fit_run(points, start, end, depth=0):
+def fit_run(points, start, end, depth=0, tolerance=FIT_ERROR):
     """Fit an open run of points with cubic Beziers within FIT_ERROR; returns control point arrays."""
     if len(points) < 3:
         length = np.linalg.norm(points[-1] - points[0])
@@ -636,16 +639,17 @@ def fit_run(points, start, end, depth=0):
     for _ in range(6):
         control = fit_bezier(points, start, end, parameters)
         errors = np.linalg.norm(bezier(control, parameters) - points, axis=1)
-        if errors.max() <= FIT_ERROR:
+        if errors.max() <= tolerance:
             return [control]
         parameters = reparameterize(points, control, parameters)
     split = int(np.argmax(errors[1:-1])) + 1 if depth < 40 else len(points) // 2
     split = min(max(split, 1), len(points) - 2)
     middle = unit(points[split - 1] - points[split + 1])
-    return fit_run(points[:split + 1], start, middle, depth + 1) + fit_run(points[split:], -middle, end, depth + 1)
+    return (fit_run(points[:split + 1], start, middle, depth + 1, tolerance)
+            + fit_run(points[split:], -middle, end, depth + 1, tolerance))
 
 
-def fit_closed(points):
+def fit_closed(points, smoothing=SMOOTHING, tolerance=FIT_ERROR):
     """Smooth closed path data through a traced contour.
 
     Sharp corners stay sharp, straight stretches become exact lines, and the
@@ -653,7 +657,7 @@ def fit_closed(points):
     """
     points = resample(points, SPACING)
     found = corners(smooth(points, 0.5 / SPACING, True))
-    smoothed = smooth(points, SMOOTHING / SPACING, True)
+    smoothed = smooth(points, smoothing / SPACING, True)
     tangent_step = max(2, int(2 / SPACING))
     if not found:
         # A smooth loop: break it in two with matching tangents.
@@ -664,7 +668,7 @@ def fit_closed(points):
     for number, begin in enumerate(breaks):
         finish = breaks[(number + 1) % len(breaks)]
         indices = np.arange(begin, finish + (len(points) if finish <= begin else 0) + 1) % len(points)
-        run = smoothed[indices] if not sharp else smooth(points[indices], SMOOTHING / SPACING, False)
+        run = smoothed[indices] if not sharp else smooth(points[indices], smoothing / SPACING, False)
         if sharp:
             start = unit(run[min(tangent_step, len(run) - 1)] - run[0])
             end = unit(run[max(len(run) - 1 - tangent_step, 0)] - run[-1])
@@ -678,14 +682,14 @@ def fit_closed(points):
                 if line_start - cursor < 3:
                     pieces.append(("L", run[line_start]))
                 else:
-                    pieces.extend(("C", control) for control in fit_run(run[cursor:line_start + 1], tangent, -direction))
+                    pieces.extend(("C", control) for control in fit_run(run[cursor:line_start + 1], tangent, -direction, tolerance=tolerance))
             pieces.append(("L", run[line_end]))
             cursor, tangent = line_end, direction
         if cursor < len(run) - 1:
             if len(run) - 1 - cursor < 3:
                 pieces.append(("L", run[-1]))
             else:
-                pieces.extend(("C", control) for control in fit_run(run[cursor:], tangent, end))
+                pieces.extend(("C", control) for control in fit_run(run[cursor:], tangent, end, tolerance=tolerance))
     first = smoothed[breaks[0]] if not sharp else smooth(points[[breaks[0]]], 1, False)[0]
     commands = [f"M{fmt(first[0])} {fmt(first[1])}"]
     for kind, value in pieces:
@@ -916,7 +920,7 @@ def fillet(run, start, end):
         return None
     delta = last - first
     reach = (delta[0] * end[1] - delta[1] * end[0]) / cross   # first + reach * start = corner
-    back = (delta[0] * start[1] - delta[1] * start[0]) / cross  # last - back * end = corner
+    back = (start[0] * delta[1] - start[1] * delta[0]) / cross  # last - back * end = corner
     if reach <= 0 or back <= 0:
         return None
     steps = np.linalg.norm(np.diff(run, axis=0), axis=1)
@@ -943,7 +947,7 @@ def fit_closed_tidy(points):
     """
     raw = resample(points, SPACING)
     if len(raw) < 16:
-        return fit_closed(points)
+        return fit_closed(points, TIDY_SMOOTHING, TIDY_FIT_ERROR)
     # Start the loop at its sharpest turn, so no straight edge wraps around the start.
     shift = int(np.argmax(turning(smooth(raw, 0.5 / SPACING, True), max(2, int(2 / SPACING)))))
     raw = np.roll(raw, -shift, axis=0)
@@ -951,7 +955,7 @@ def fit_closed_tidy(points):
     found = corners(smooth(raw, 0.5 / SPACING, True))
     lines = tidy_lines(raw, found)
     if not lines:
-        return fit_closed(points)
+        return fit_closed(points, TIDY_SMOOTHING, TIDY_FIT_ERROR)
     snap_lines(lines, raw)
 
     def project(line, point):
@@ -988,7 +992,11 @@ def fit_closed_tidy(points):
         chord = control[3] - control[0]
         length = np.linalg.norm(chord)
         normal = np.array([-chord[1], chord[0]]) / max(length, 1e-9)
-        if length > 0 and max(abs((control[1] - control[0]) @ normal), abs((control[2] - control[0]) @ normal)) < 0.25:
+        # Written as a line only when it is straight in direction too: a short piece
+        # bending 15 degrees stays within 0.25 px of its chord, and a chain of such
+        # lines shows as kinks when zoomed in.
+        if length > 0 and max(abs((control[1] - control[0]) @ normal), abs((control[2] - control[0]) @ normal)) < min(
+                0.25, length * math.tan(math.radians(TIDY_STRAIGHT))):
             commands.append(f"L{fmt(control[3][0])} {fmt(control[3][1])}")
         else:
             commands.append("C" + " ".join(f"{fmt(x)} {fmt(y)}" for x, y in control[1:]))
@@ -1017,7 +1025,7 @@ def fit_closed_tidy(points):
                 run[0] = line["b"]
             if piece == len(cuts) - 2:
                 run[-1] = following["a"]
-            run = smooth(run, SMOOTHING / SPACING, False)
+            run = smooth(run, TIDY_SMOOTHING / SPACING, False)
             if len(run) < 4:
                 commands.append(f"L{fmt(run[-1][0])} {fmt(run[-1][1])}")
                 continue
@@ -1027,7 +1035,7 @@ def fit_closed_tidy(points):
             if corner is not None:
                 emit_curve(corner)
                 continue
-            for control in fit_run(run, start, end):
+            for control in fit_run(run, start, end, tolerance=TIDY_FIT_ERROR):
                 emit_curve(control)
     return " ".join(commands[:-1] if commands[-1] == commands[0].replace("M", "L") else commands) + "Z"
 

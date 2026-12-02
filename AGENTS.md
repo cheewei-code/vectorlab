@@ -100,7 +100,10 @@ Read [docs/ai-in-the-loop.md](docs/ai-in-the-loop.md) before adding any AI featu
    they stay within 1.25 px of the trace, and meet at exact intersections
    only where the trace has a corner; otherwise the curve between two lines
    is one cubic (`fillet`) whose handles stop where the lines would meet, so
-   a rounded corner never bulges or hooks.
+   a rounded corner never bulges or hooks. Curves on the tidy path are
+   smoothed over 2 px (not 1) and fitted within 0.75 px (not 0.5), and a
+   fitted piece becomes a line only when it bends under 2 degrees: tracing
+   noise otherwise shows as wobble and small kinks when zoomed in.
    Tidy also completes partly covered regions (`hidden_shape`): outline
    points are visible where they border an earlier region or transparency
    and hidden under later regions or past the canvas edge. A circle,
