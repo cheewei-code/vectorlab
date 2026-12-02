@@ -14,7 +14,7 @@ import xml.etree.ElementTree as ET
 from jsonschema import ValidationError
 from PIL import Image, ImageOps, UnidentifiedImageError
 
-from providers import (REVIEW_TIMEOUT, ProviderError, generate_scene, label_parts, load_connections,
+from providers import (REVIEW_TIMEOUT, ProviderError, generate_scene, geometry_version, label_parts, load_connections,
                        refine_prompt, refine_scene, review_prompt, review_rounds, review_scene,
                        supports_refine, uses_outlines)
 import outlines
@@ -72,11 +72,13 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/connections":
             self.send_json(200, [
                 {"id": "trace", "label": "Standard Trace", "detail": "Local tracing", "refine": False, "review": 0,
-                 "description": TRACE_DESCRIPTION},
+                 "tidy": False, "description": TRACE_DESCRIPTION},
                 {"id": "precise", "label": "Precise Trace", "detail": "Local curve and shape fitting",
-                 "refine": False, "review": 0, "description": PRECISE_DESCRIPTION},
+                 "refine": False, "review": 0, "tidy": False, "description": PRECISE_DESCRIPTION},
                 *({"id": identifier, "label": config["label"], "detail": "AI reconstruction",
                    "refine": supports_refine(config), "review": review_rounds(config),
+                   # Straightening is part of outline geometry 2, so only those connections offer it.
+                   "tidy": uses_outlines(config) and geometry_version(config) >= 2,
                    "description": describe_connection(config)}
                   for identifier, config in self.server.connections.items()),
             ])
@@ -106,7 +108,12 @@ class Handler(BaseHTTPRequestHandler):
         # Read the upload before any other rejection so the client receives the
         # error instead of a reset connection.
         data = self.rfile.read(length)
-        connection = parse_qs(target.query).get("connection", [""])[0]
+        query = parse_qs(target.query)
+        connection = query.get("connection", [""])[0]
+        # Geometry 2 clean-up options are on unless the page turns them off.
+        tidy = query.get("tidy", ["1"])[0] != "0"
+        strokes = query.get("strokes", ["1"])[0] != "0"
+        corners = query.get("corners", ["1"])[0] != "0"
         config = self.server.connections.get(connection)
         if connection not in LOCAL and config is None:
             self.send_json(400, {"error": "Choose a configured connection."})
@@ -115,11 +122,11 @@ class Handler(BaseHTTPRequestHandler):
             self.send_json(429, {"error": "VectorLab is busy. Try again shortly."})
             return
         try:
-            self.generate(connection, config, data)
+            self.generate(connection, config, data, tidy, strokes, corners)
         finally:
             self.server.slots.release()
 
-    def generate(self, connection, config, data):
+    def generate(self, connection, config, data, tidy=True, strokes=True, corners=True):
         try:
             image = open_image(data)
         except ImageTooLarge as error:
@@ -150,11 +157,14 @@ class Handler(BaseHTTPRequestHandler):
                 image.save(normalized, "PNG")
                 if uses_outlines(config):
                     # VectorLab traces and fits the geometry; the model only names the parts.
-                    measured = outlines.measure(image)
+                    geometry = geometry_version(config)
+                    measured = outlines.measure(image, geometry, tidy=tidy, strokes=strokes, corners=tidy and corners)
                     marked = BytesIO()
                     outlines.mark_image(image, measured).save(marked, "PNG")
+                    # The model says which parts have designed round corners; code measures and draws them.
                     plan, model = label_parts(config, normalized.getvalue(), marked.getvalue(), *image.size,
-                                              outlines.label_listing(measured))
+                                              outlines.label_listing(measured),
+                                              round_corners=geometry >= 2 and tidy and corners)
                     try:
                         scene, notes = outlines.assemble(measured, plan, plan.get("title"))
                         notes += flatness_notes(measured)
@@ -246,7 +256,7 @@ class Handler(BaseHTTPRequestHandler):
             self.send_json(400, {"error": str(error) or "Invalid refinement request."})
             return
 
-        measured = outlines.measure(source) if uses_outlines(config) else None
+        measured = outlines.measure(source, geometry_version(config)) if uses_outlines(config) else None
         try:
             if review:
                 images, layout = refine.prepare_review(source, render, regions)

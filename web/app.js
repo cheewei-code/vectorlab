@@ -440,6 +440,7 @@ function describeConnection() {
   // The server describes each option, since only it knows a connection's settings.
   el("connection-note").textContent = mode.description || (mode.detail === AI
     ? "Sends your image to this connection to create an editable scene." : "Runs on this device.");
+  el("geometry-options").hidden = !mode.tidy;
 }
 
 async function generate() {
@@ -454,7 +455,10 @@ async function generate() {
   status(selected.review ? `Generating with ${selected.label} (then reviewing up to ${selected.review}×)…`
     : `Generating with ${selected.label}…`);
   try {
-    const response = await fetch(`/api/generate?connection=${encodeURIComponent(selected.id)}`, {
+    const options = selected.tidy
+      ? `&tidy=${el("tidy").checked ? 1 : 0}&strokes=${el("strokes").checked ? 1 : 0}`
+        + `&corners=${el("corners").checked ? 1 : 0}` : "";
+    const response = await fetch(`/api/generate?connection=${encodeURIComponent(selected.id)}${options}`, {
       method: "POST", body: imageFile,
     });
     const result = await response.json().catch(() => ({}));
@@ -1025,6 +1029,8 @@ el("undo").addEventListener("click", undo);
 el("show-candidate").addEventListener("click", () => { showingPrevious = false; refreshOutput(); });
 el("show-previous").addEventListener("click", () => { showingPrevious = true; refreshOutput(); });
 el("show-changes").addEventListener("change", refreshOutput);
+// Arcs replace rounded corners on the straightened path only.
+el("tidy").addEventListener("change", () => { el("corners").disabled = !el("tidy").checked; });
 el("copy").addEventListener("click", async () => {
   try {
     await navigator.clipboard.writeText(current.svg);

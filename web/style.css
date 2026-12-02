@@ -108,6 +108,8 @@ figcaption span:last-child { color: var(--muted); font-weight: 450; font-variant
 .review-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 8px; }
 .review-actions .spacer { flex: 1; }
 .check { display: flex; align-items: center; gap: 6px; color: var(--muted); }
+.check[hidden] { display: none; }
+.check.option { margin-top: 10px; font-size: .85rem; }
 .output-toolbar { border-top: 1px solid var(--line); font-size: .83rem; color: var(--muted); flex-wrap: wrap; }
 .output-meta { display: flex; flex-wrap: wrap; gap: 2px 12px; margin: 0; }
 #fidelity { color: var(--ink); font-variant-numeric: tabular-nums; }

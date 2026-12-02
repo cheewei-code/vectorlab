@@ -73,6 +73,73 @@ Read [docs/ai-in-the-loop.md](docs/ai-in-the-loop.md) before adding any AI featu
    px matches turning over 8 px; straight stretches (10 px or more, within 0.6
    px, bending 3 degrees or less) become lines; thin blend colours are
    antialiasing bands and are dropped.
+   **Geometry 2** (opt-in per connection with `"geometry": 2`; on for the
+   Claude connections while it is proven there) changes three things:
+   the palette is every colour that fills coherent solid 3x3 patches (so a
+   0.03% neck shadow and greys 10 apart survive), plus histogram colours
+   over 12 from all of them for thin lines; thin slivers whose colour is a
+   blend of their two neighbours, and specks, are relabelled to the nearest
+   colour instead of being dropped as noise (dropping them left seams); and
+   `assemble` re-traces each region 1.5 px under the regions painted after
+   it (`underlaps`), so neighbours overlap and no seam shows, while every
+   visible edge stays the upper region's exact edge. Contours are moved half
+   a traced pixel outward (`outset`), from pixel centres to pixel edges.
+   Thin off-palette lines almost entirely inside one colour get a colour of
+   their own (`interior_lines`, the creases of a hand). With `tidy` (the
+   page's "Straighten near-straight lines", on by default, `tidy=0` turns it
+   off) `fit_closed_tidy` writes straight stretches as exact lines: a
+   stretch is a line when its RMS distance is 0.3 px or less, no point is
+   over 1 px off, and a fitted parabola bows 0.25 px or less (noise averages
+   out, a real curve does not), it turns no more than 1.5 degrees end to
+   end (8 x bow / length; a chain of chords would turn a gentle arc into a
+   polygon), and it is 30 px or longer or ends at a corner. Line ends are
+   trimmed where they stray over 0.35 px, so they stop where a rounded
+   corner begins. Line directions point the way the outline runs (the
+   curves after a line leave along it). Lines snap to horizontal and
+   vertical within 1 degree and to each other within 1.5 degrees, only while
+   they stay within 1.25 px of the trace, and meet at exact intersections
+   only where the trace has a corner; otherwise the curve between two lines
+   is one cubic (`fillet`) whose handles stop where the lines would meet, so
+   a rounded corner never bulges or hooks. Curves on the tidy path are
+   smoothed over 2 px (not 1) and fitted within 0.75 px (not 0.5), and a
+   fitted piece becomes a line only when it bends under 2 degrees: tracing
+   noise otherwise shows as wobble and small kinks when zoomed in.
+   With `corners` (the page's "Draw rounded corners as true arcs", on by
+   default with tidy, `corners=0` turns it off) `round_arcs` draws a rounded
+   corner as an exact `A` arc: one tangent to both lines (`RoundCorner`, for
+   the curve between two unjoined lines with no sharp corner inside it,
+   ignoring corners within 4 px of a line end, which are junctions), or one
+   tangent to a line and ending at the nearest sharp corner (`half_arc`).
+   Arcs eat at most half of each line and are kept within 0.75 px of the
+   trace (lightly smoothed, counting only the stretch they replace). The
+   label prompt then asks for `"round_corners"`, the parts designed with
+   round corners (part ids or region ids; unknown entries are ignored); in
+   those, arcs may be 1.5 px off and radii within 30% share their median.
+   Without geometry 2, tidy, and corners the label prompt is unchanged.
+   Tidy also completes partly covered regions (`hidden_shape`): outline
+   points are visible where they border an earlier region or transparency
+   and hidden under later regions or past the canvas edge. A circle,
+   ellipse, or rounded rectangle is fitted to the visible points (or, when
+   under a quarter is visible, the smallest enclosing shapes that still
+   follow 80% of the outline within 2 px), at most 1.5 times the region's
+   size, and kept only if what it misses or adds where nothing hides it is
+   no deeper than 0.75 px beyond 4 source pixels; the fewest changed visible
+   pixels wins. With `strokes` (`strokes=0` turns it off) `bar_line` draws a
+   region whose two long sides are straight and parallel (under 0.5 px of
+   taper), at most 6 px thick and 4 times longer, as a stroked `line`, and
+   `outlined_shapes` gives a whole shape a stroke when a band around it,
+   grown 0.25 px at a time, is one earlier region (or hidden) for at least 97%
+   and ends before 6 px; the band is cut out of that line art, which keeps
+   1.5 px under the stroke where other lines join, and thin rim slivers left
+   beside the stroke are dropped. Near-pill rounded rectangles (radius 80% of
+   the short half side or more) get fully round ends when the outline agrees
+   (`pill`). With tidy, `sector_fit` draws a region whose outline is two
+   concentric arcs (one for a pie slice) and two straight cuts as exact `A`
+   arcs; cuts need not be radial. `harmonise_sectors` gives slices within
+   3 px one centre (weighted by arc length), radii within 2.5 px one radius,
+   and neighbouring cuts within 1.5 px and 1 degree one line; a cut or arc
+   under a later slice moves 1.5 px beneath it.
+   Version 1 output must stay byte-for-byte unchanged.
 4. **Paint order comes from containment, not from the model.** Regions are
    drawn over the holes other regions fill (no hairline seams); holes that
    show transparency stay holes.

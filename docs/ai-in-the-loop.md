@@ -52,8 +52,14 @@ Understanding, not measurement:
 - Area edits from an instruction ("make the smile bigger"). Today the model
   still rewrites scene JSON here; the better shape is for it to describe the
   change and for code to apply it exactly.
-- Future: deciding where shared line art splits between objects, and
-  recognising intent (a perfect circle, parallel lines, real text).
+- Recognising intent. The first case: with geometry 2 the label reply may
+  list `"round_corners"`, the parts designed with round corners (a screen, a
+  chair back). The model only names them; code finds each corner, fits the
+  circle tangent to both edges, and draws an exact arc, allowing 1.5 px
+  from the trace in those parts instead of 0.75 px, with one shared radius
+  for alike corners.
+- Future: deciding where shared line art splits between objects, and more
+  intent (a perfect circle, parallel lines, real text).
 
 Without the model the geometry is the same but anonymous: Precise Trace runs
 this exact pipeline with no AI and scores the same, naming parts only by

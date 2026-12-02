@@ -388,10 +388,10 @@ a `label` and a `type`. Any entry may also have a `description`:
 
 | Type | For | Required | Optional |
 |---|---|---|---|
-| `command` | A trusted local bridge, such as the Claude Code bridge | `command` (argument list) | `model`, `refine`, `outlines`, `review` |
-| `anthropic` | The Claude API with an API key | `url`, `model`, `key_env` | `outlines` (default on), `review` (default 2) |
-| `codex` | The signed-in Codex CLI | | `model`, `outlines` (default on) |
-| `openai-compatible` | Ollama, LM Studio, OpenAI, and similar | `url`, `model` | `key_env`, `outlines`, `reasoning_effort` |
+| `command` | A trusted local bridge, such as the Claude Code bridge | `command` (argument list) | `model`, `refine`, `outlines`, `geometry`, `review` |
+| `anthropic` | The Claude API with an API key | `url`, `model`, `key_env` | `outlines` (default on), `geometry`, `review` (default 2) |
+| `codex` | The signed-in Codex CLI | | `model`, `outlines` (default on), `geometry` |
+| `openai-compatible` | Ollama, LM Studio, OpenAI, and similar | `url`, `model` | `key_env`, `outlines`, `geometry`, `reasoning_effort` |
 
 Options:
 
@@ -405,6 +405,40 @@ Options:
 - `outlines`: VectorLab traces the image and fits the geometry, and the model
   only names the parts. See [Traced outlines](#traced-outlines-the-model-names-vectorlab-draws).
   On by default for `anthropic` and `codex`; `false` turns it off.
+- `geometry`: the outline engine version, `1` (default) or `2`. Version 2
+  keeps every solid colour of the source, including small details and greys a
+  few levels apart, and thin lines drawn inside one colour (the creases of a
+  hand); gives antialiasing slivers to the colours around them; traces shapes
+  to pixel edges rather than pixel centres; and extends each region 1.5 px
+  under the regions painted on top of it, so no hairline seams show between
+  neighbouring colours. With version 2 the page shows three options, all on
+  by default:
+  - **Straighten lines and complete hidden shapes**: edges that are straight
+    apart from tracing noise become exact lines that meet at exact corners,
+    lines within a degree of horizontal or vertical are snapped, and nearly
+    parallel lines of one shape are made parallel; rounded corners stay
+    rounded, and curves that really bend, even gently,
+    stay curves. A shape partly covered by others (a seat under its outline,
+    the hole of a donut chart) becomes a whole rectangle, rounded rectangle,
+    circle, or ellipse when one matches what is visible, and changes no
+    visible pixel. Donut and pie chart slices become exact arcs and straight
+    cuts, with one centre and shared radii for the whole chart.
+  - **Draw rounded corners as true arcs** (with straightening): a rounded
+    corner between two straight edges, or between an edge and a sharp point,
+    becomes an exact circular arc that leaves both edges smoothly, when one
+    fits within 0.75 px. The AI also says which parts are designed with
+    round corners (a screen, a card, a chair back); there arcs may differ
+    from the trace by up to 1.5 px, and alike corners of a shape share one
+    radius. The AI only names the parts; VectorLab measures and draws.
+  - **Draw thin bars as stroked lines**: straight bars of even width (chair
+    legs, legend lines, creases) become one `<line>` with a stroke width, and
+    a filled shape with a drawn outline (a seat) becomes one shape with fill
+    and stroke, the outline cut out of the line art around it. Recolour
+    strokes with `stroke`, not `fill`; turn the option off for fill-only
+    output.
+
+  Version 2 is on for the Claude connections in the example while it is
+  proven there; Precise Trace and the other connections stay on version 1.
 - `reasoning_effort`: `none`, `low`, `medium`, or `high`, sent to an
   OpenAI-compatible server. On Ollama, `none` turns off the thinking phase of
   reasoning models such as Qwen; `low` did not shorten it in our tests.
