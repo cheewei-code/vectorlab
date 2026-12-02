@@ -104,6 +104,18 @@ Read [docs/ai-in-the-loop.md](docs/ai-in-the-loop.md) before adding any AI featu
    smoothed over 2 px (not 1) and fitted within 0.75 px (not 0.5), and a
    fitted piece becomes a line only when it bends under 2 degrees: tracing
    noise otherwise shows as wobble and small kinks when zoomed in.
+   With `corners` (the page's "Draw rounded corners as true arcs", on by
+   default with tidy, `corners=0` turns it off) `round_arcs` draws a rounded
+   corner as an exact `A` arc: one tangent to both lines (`RoundCorner`, for
+   the curve between two unjoined lines with no sharp corner inside it,
+   ignoring corners within 4 px of a line end, which are junctions), or one
+   tangent to a line and ending at the nearest sharp corner (`half_arc`).
+   Arcs eat at most half of each line and are kept within 0.75 px of the
+   trace (lightly smoothed, counting only the stretch they replace). The
+   label prompt then asks for `"round_corners"`, the parts designed with
+   round corners (part ids or region ids; unknown entries are ignored); in
+   those, arcs may be 1.5 px off and radii within 30% share their median.
+   Without geometry 2, tidy, and corners the label prompt is unchanged.
    Tidy also completes partly covered regions (`hidden_shape`): outline
    points are visible where they border an earlier region or transparency
    and hidden under later regions or past the canvas edge. A circle,

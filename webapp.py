@@ -113,6 +113,7 @@ class Handler(BaseHTTPRequestHandler):
         # Geometry 2 clean-up options are on unless the page turns them off.
         tidy = query.get("tidy", ["1"])[0] != "0"
         strokes = query.get("strokes", ["1"])[0] != "0"
+        corners = query.get("corners", ["1"])[0] != "0"
         config = self.server.connections.get(connection)
         if connection not in LOCAL and config is None:
             self.send_json(400, {"error": "Choose a configured connection."})
@@ -121,11 +122,11 @@ class Handler(BaseHTTPRequestHandler):
             self.send_json(429, {"error": "VectorLab is busy. Try again shortly."})
             return
         try:
-            self.generate(connection, config, data, tidy, strokes)
+            self.generate(connection, config, data, tidy, strokes, corners)
         finally:
             self.server.slots.release()
 
-    def generate(self, connection, config, data, tidy=True, strokes=True):
+    def generate(self, connection, config, data, tidy=True, strokes=True, corners=True):
         try:
             image = open_image(data)
         except ImageTooLarge as error:
@@ -156,11 +157,14 @@ class Handler(BaseHTTPRequestHandler):
                 image.save(normalized, "PNG")
                 if uses_outlines(config):
                     # VectorLab traces and fits the geometry; the model only names the parts.
-                    measured = outlines.measure(image, geometry_version(config), tidy=tidy, strokes=strokes)
+                    geometry = geometry_version(config)
+                    measured = outlines.measure(image, geometry, tidy=tidy, strokes=strokes, corners=tidy and corners)
                     marked = BytesIO()
                     outlines.mark_image(image, measured).save(marked, "PNG")
+                    # The model says which parts have designed round corners; code measures and draws them.
                     plan, model = label_parts(config, normalized.getvalue(), marked.getvalue(), *image.size,
-                                              outlines.label_listing(measured))
+                                              outlines.label_listing(measured),
+                                              round_corners=geometry >= 2 and tidy and corners)
                     try:
                         scene, notes = outlines.assemble(measured, plan, plan.get("title"))
                         notes += flatness_notes(measured)

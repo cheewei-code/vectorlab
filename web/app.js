@@ -456,7 +456,8 @@ async function generate() {
     : `Generating with ${selected.label}…`);
   try {
     const options = selected.tidy
-      ? `&tidy=${el("tidy").checked ? 1 : 0}&strokes=${el("strokes").checked ? 1 : 0}` : "";
+      ? `&tidy=${el("tidy").checked ? 1 : 0}&strokes=${el("strokes").checked ? 1 : 0}`
+        + `&corners=${el("corners").checked ? 1 : 0}` : "";
     const response = await fetch(`/api/generate?connection=${encodeURIComponent(selected.id)}${options}`, {
       method: "POST", body: imageFile,
     });
@@ -1028,6 +1029,8 @@ el("undo").addEventListener("click", undo);
 el("show-candidate").addEventListener("click", () => { showingPrevious = false; refreshOutput(); });
 el("show-previous").addEventListener("click", () => { showingPrevious = true; refreshOutput(); });
 el("show-changes").addEventListener("change", refreshOutput);
+// Arcs replace rounded corners on the straightened path only.
+el("tidy").addEventListener("change", () => { el("corners").disabled = !el("tidy").checked; });
 el("copy").addEventListener("click", async () => {
   try {
     await navigator.clipboard.writeText(current.svg);

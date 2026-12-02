@@ -77,6 +77,9 @@ TIDY_STRAIGHT = 2.0     # Degrees within which a fitted curve piece is written a
 TIDY_SMOOTHING = 2.0    # Gaussian sigma, in source pixels, for curves between lines.
 TIDY_FIT_ERROR = 0.75   # Largest distance from a curve between lines to its smoothed points.
 TIDY_END = 0.35         # A line end whose points stray this far from the line is curving away; it is trimmed.
+ROUND_FIT = 0.75        # A rounded corner becomes an exact circular arc when one fits within this...
+ROUND_MARKED = 1.5      # ...or within this in a part the model says has designed round corners.
+ROUND_SHARE = 1.3       # Radii of one marked outline within this ratio of each other share one radius.
 HIDDEN_MIN_POINTS = 40  # Fewest visible outline points that can show a partly covered shape.
 HIDDEN_MIN_VISIBLE = 0.25  # Least share of a partly covered outline that must be visible.
 HIDDEN_SLACK = 4        # Source pixels a whole shape may miss, or add where nothing hides it.
@@ -936,14 +939,213 @@ def fillet(run, start, end):
     return control if errors.max() <= 1.5 * FIT_ERROR else None
 
 
-def fit_closed_tidy(points):
+class RoundCorner:
+    """The circular arcs tangent to two lines that could draw the rounded corner between them.
+
+    The lines are fixed (point, unit direction along the outline); only the
+    radius is free, so the arc always leaves one line and joins the other
+    tangentially. `limits` caps how far the arc may eat into each line, so
+    two arcs on one line never cross. Errors are measured against the traced
+    points between the lines (`gap`, a mask of run) and any line ends the
+    arc replaces, with 1 px to spare.
+    """
+
+    def __init__(self, run, gap, first, incoming, last, outgoing, limits):
+        cross = incoming[0] * outgoing[1] - incoming[1] * outgoing[0]
+        self.ok = abs(cross) >= math.sin(math.radians(8)) and incoming @ outgoing > -0.95
+        if not self.ok:
+            return
+        delta = last - first
+        reach = (delta[0] * outgoing[1] - delta[1] * outgoing[0]) / cross
+        back = (incoming[0] * delta[1] - incoming[1] * delta[0]) / cross
+        self.ok = reach > -0.5 and back > -0.5
+        self.corner = first + incoming * reach
+        self.incoming, self.outgoing, self.run, self.gap = incoming, outgoing, run, gap
+        half = math.atan2(abs(cross), float(incoming @ outgoing)) / 2
+        self.tan, self.cos = math.tan(half), math.cos(half)
+        self.inward = unit(outgoing - incoming)
+        self.sweep = int(cross > 0)
+        self.most = min(reach + limits[0], back + limits[1])   # largest tangent length
+        self.ok = self.ok and self.most > 0.5
+
+    def errors(self, radius):
+        """Largest distance from the traced points to the line-arc-line path, for each radius."""
+        radius = np.atleast_1d(radius)[:, None]
+        tangent = radius * self.tan
+        centre = self.corner + self.inward * (radius / self.cos)[..., None]
+        offset = self.run[None] - self.corner
+        before, after = offset @ self.incoming, offset @ self.outgoing
+        on_arc = np.abs(np.linalg.norm(self.run[None] - centre, axis=-1) - radius)
+        on_in = np.abs(offset[..., 0] * self.incoming[1] - offset[..., 1] * self.incoming[0])
+        on_out = np.abs(offset[..., 0] * self.outgoing[1] - offset[..., 1] * self.outgoing[0])
+        distance = np.where(before <= -tangent, on_in, np.where(after >= tangent, on_out, on_arc))
+        # Only the stretch the arc replaces counts; the lines' own noise beyond it is not the arc's.
+        distance[((before < -tangent - 1) | (after > tangent + 1)) & ~self.gap] = 0
+        return distance.max(axis=1)
+
+    def best(self):
+        """(radius, error) of the arc that fits best: a coarse scan, then a finer one around it."""
+        top = self.most / self.tan
+        radii = np.linspace(0.25, top, 48)
+        errors = self.errors(radii)
+        found = int(errors.argmin())
+        fine = np.linspace(radii[max(found - 1, 0)], radii[min(found + 1, len(radii) - 1)], 25)
+        errors = self.errors(fine)
+        return float(fine[errors.argmin()]), float(errors.min())
+
+    def fits(self, radius):
+        return radius * self.tan <= self.most
+
+    def ends(self, radius):
+        """The arc's two tangent points: where it leaves the first line and joins the second."""
+        tangent = radius * self.tan
+        return self.corner - self.incoming * tangent, self.corner + self.outgoing * tangent
+
+
+def round_corners(candidates, marked):
+    """Radius for each candidate corner of one outline that becomes an exact arc (None to keep the curve).
+
+    A corner the trace already follows within ROUND_FIT is an arc anywhere.
+    In an outline the model marked as designed with round corners, corners
+    within ROUND_MARKED are arcs too, and radii within ROUND_SHARE of each
+    other become their median, the way a designer sets one corner radius.
+    """
+    fitted = [candidate.best() if candidate else None for candidate in candidates]
+    limit = ROUND_MARKED if marked else ROUND_FIT
+    radii = [found[0] if found and found[1] <= limit else None for found in fitted]
+    if not marked:
+        return radii
+    ordered = sorted((radius, number) for number, radius in enumerate(radii) if radius is not None)
+    groups = []
+    for radius, number in ordered:
+        if groups and radius <= groups[-1][0][0] * ROUND_SHARE:
+            groups[-1].append((radius, number))
+        else:
+            groups.append([(radius, number)])
+    for group in groups:
+        shared = float(np.median([radius for radius, _ in group]))
+        for _, number in group:
+            if candidates[number].fits(shared) and candidates[number].errors(shared)[0] <= ROUND_MARKED:
+                radii[number] = shared
+    return radii
+
+
+def half_arc(run, between, origin, direction, target, limit):
+    """(radius, error, tangent point, sweep) of the arc leaving a line tangentially and ending at a corner.
+
+    For a rounded corner that runs from a line into a sharp point (where a
+    strip tapers, or two shapes meet), not into another line. The tangent
+    point slides along the line (back by up to `limit`); the arc through it
+    and `target` is then fixed. Errors count as in RoundCorner. None when no
+    such arc turns under 170 degrees.
+    """
+    normal = np.array([-direction[1], direction[0]])
+    if (target - origin) @ normal < 0:
+        normal = -normal
+    ahead = float((target - origin) @ direction)
+    slides = np.linspace(-limit, ahead - 0.25, 64)
+    if len(slides) == 0 or slides[-1] <= slides[0]:
+        return None
+    tangent = origin + slides[:, None] * direction
+    chord = target - tangent
+    height = chord @ normal
+    along = chord @ direction
+    good = (height > 0.25) & (2 * np.arctan2(height, along) <= math.radians(170))
+    if not good.any():
+        return None
+    radius = (chord * chord).sum(axis=1) / (2 * np.maximum(height, 1e-9))
+    centre = tangent + radius[:, None] * normal
+    offset = run[None] - tangent[:, None]
+    forward = offset @ direction
+    distance = np.where(forward < 0, np.abs(offset @ normal),
+                        np.abs(np.linalg.norm(run[None] - centre[:, None], axis=-1) - radius[:, None]))
+    distance[(forward < -1) & ~between] = 0
+    errors = np.where(good, distance.max(axis=1), np.inf)
+    best = int(errors.argmin())
+    sweep = int(direction[0] * normal[1] - direction[1] * normal[0] > 0)
+    return float(radius[best]), float(errors[best]), tangent[best], sweep
+
+
+def gap_cuts(indices, found):
+    """Where fit_closed_tidy splits the curve between two lines: at sharp corners, unless it is short."""
+    if len(indices) <= TIDY_FILLET / SPACING:
+        return [0, len(indices) - 1]
+    return [0, *[position for position, index in enumerate(indices[1:-1], 1) if index in found], len(indices) - 1]
+
+
+def round_arcs(raw, lines, found, marked):
+    """{line number: {"whole" or "first"/"last": (radius, sweep)}}: rounded corners drawn as exact arcs.
+
+    "whole" is one arc from a line to the next (RoundCorner), for the curve
+    between two unjoined lines with no sharp corner inside it, the same curve
+    fit_closed_tidy would otherwise draw as one fillet. Otherwise "first" and
+    "last" are arcs from a line to the sharp corner nearest it (half_arc).
+    Moves the line ends to the arcs' tangent points.
+    """
+    with np.errstate(all="ignore"):  # NumPy on macOS can warn spuriously inside matmul.
+        return _round_arcs(raw, lines, found, marked)
+
+
+def _round_arcs(raw, lines, found, marked):
+    count, margin = len(raw), int(4 / SPACING)
+    limit = ROUND_MARKED if marked else ROUND_FIT
+    candidates, halves = [], {}
+    for number, line in enumerate(lines):
+        following = lines[(number + 1) % len(lines)]
+        candidates.append(None)
+        gap = (following["start"] - line["end"]) % count
+        if line is following or np.allclose(line["b"], following["a"]) or gap < 3:
+            continue
+        # The traced points around the corner, half way back along both lines.
+        before = (line["end"] - line["start"]) // 2
+        after = (following["end"] - following["start"]) // 2
+        indices = np.arange(line["end"] - before, line["end"] + gap + after + 1) % count
+        run = smooth(raw[indices], SMOOTHING / SPACING, False)
+        between = np.zeros(len(run), bool)
+        between[before:before + gap + 1] = True
+        limits = (0.5 * float(np.linalg.norm(line["b"] - line["a"])),
+                  0.5 * float(np.linalg.norm(following["b"] - following["a"])))
+        # A corner found where a line ends is often a junction with other line work, not a bend.
+        cuts = gap_cuts(indices[before:before + gap + 1], found)
+        if len(cuts) == 2 or all(cut < margin or cut > gap - margin for cut in cuts[1:-1]):
+            candidate = RoundCorner(run, between, line["b"], line["direction"], following["a"],
+                                    following["direction"], limits)
+            candidates[-1] = candidate if candidate.ok else None
+        if len(cuts) > 2:
+            first, last = before + cuts[1], before + cuts[-2]
+            halves[number] = (
+                half_arc(run[:first + 1], between[:first + 1], line["b"], line["direction"], raw[indices[first]],
+                         limits[0]),
+                half_arc(run[last:][::-1], between[last:][::-1], following["a"], -following["direction"],
+                         raw[indices[last]], limits[1]))
+    arcs = {}
+    for number, radius in enumerate(round_corners(candidates, marked)):
+        following = lines[(number + 1) % len(lines)]
+        if radius is not None:
+            candidate = candidates[number]
+            lines[number]["b"], following["a"] = candidate.ends(radius)
+            arcs[number] = {"whole": (radius, candidate.sweep)}
+            continue
+        first, last = halves.get(number, (None, None))
+        if first and first[1] <= limit:
+            lines[number]["b"] = first[2]
+            arcs.setdefault(number, {})["first"] = (first[0], first[3])
+        if last and last[1] <= limit:
+            following["a"] = last[2]
+            arcs.setdefault(number, {})["last"] = (last[0], 1 - last[3])
+    return arcs
+
+
+def fit_closed_tidy(points, rounding=None):
     """Like fit_closed, but straight edges become exact lines and meet at exact corners.
 
     Tracing noise of a fraction of a pixel makes a straight edge wobble when
     a curve fitter follows it within FIT_ERROR. Here straight stretches are
     found with a noise-aware test (line_fit), snapped (snap_lines), joined at
     their intersection where they meet at a corner, and only the parts between
-    lines are fitted as curves.
+    lines are fitted as curves. With `rounding` ("auto", or "marked" for a
+    part the model says has round corners) rounded corners that fit a circle
+    become exact arcs (round_arcs).
     """
     raw = resample(points, SPACING)
     if len(raw) < 16:
@@ -985,6 +1187,7 @@ def fit_closed_tidy(points):
         if np.linalg.norm(corner - line["b"]) <= TIDY_JOIN and np.linalg.norm(corner - following["a"]) <= TIDY_JOIN:
             line["b"] = following["a"] = corner
 
+    arcs = round_arcs(raw, lines, found, rounding == "marked") if rounding else {}
     step = max(2, int(2 / SPACING))
     commands = [f"M{fmt(lines[0]['a'][0])} {fmt(lines[0]['a'][1])}"]
 
@@ -1004,6 +1207,11 @@ def fit_closed_tidy(points):
     for number, line in enumerate(lines):
         commands.append(f"L{fmt(line['b'][0])} {fmt(line['b'][1])}")
         following = lines[(number + 1) % len(lines)]
+        arc = arcs.get(number, {})
+        if "whole" in arc:
+            radius, sweep = arc["whole"]
+            commands.append(f"A{fmt(radius)} {fmt(radius)} 0 0 {sweep} {fmt(following['a'][0])} {fmt(following['a'][1])}")
+            continue
         if np.allclose(line["b"], following["a"]):
             continue
         indices = np.arange(line["end"], following["start"] + (count if following["start"] <= line["end"] else 0) + 1) % count
@@ -1013,10 +1221,15 @@ def fit_closed_tidy(points):
         # The curve between two lines, split at any sharp corner inside it.
         # A short curve between two lines is a rounded corner: one fillet that leaves
         # both lines tangentially, even where the corner test fired on its tight turn.
-        fillet_gap = len(indices) <= TIDY_FILLET / SPACING
-        inner = [] if fillet_gap else [position for position, index in enumerate(indices[1:-1], 1) if index in found]
-        cuts = [0, *inner, len(indices) - 1]
+        cuts = gap_cuts(indices, found)
         for piece, (begin, finish) in enumerate(zip(cuts, cuts[1:])):
+            # A rounded corner from a line into a sharp corner, drawn as an exact arc.
+            ends = {0: "first", len(cuts) - 2: "last"} if len(cuts) > 2 else {}
+            if ends.get(piece) in arc:
+                radius, sweep = arc[ends[piece]]
+                point = following["a"] if piece == len(cuts) - 2 else raw[indices[finish]]
+                commands.append(f"A{fmt(radius)} {fmt(radius)} 0 0 {sweep} {fmt(point[0])} {fmt(point[1])}")
+                continue
             # Smoothed on its own with its ends pinned (on the lines, or at a corner):
             # smoothing the whole loop pulls a tight corner inward, and a curve forced
             # back onto the line from there hooks.
@@ -1070,7 +1283,7 @@ def shape_of(contour):
 
 # ---------- Measurement ----------
 
-def measure(image, geometry=1, tidy=False, strokes=False):
+def measure(image, geometry=1, tidy=False, strokes=False, corners=False):
     """Trace the colour regions of an RGBA image.
 
     `geometry` 2 uses the solid-colour palette and makes `assemble` extend
@@ -1079,7 +1292,8 @@ def measure(image, geometry=1, tidy=False, strokes=False):
     `tidy` (geometry 2 only) makes `assemble` write near-straight edges as
     exact lines (fit_closed_tidy) and partly covered regions as whole shapes
     (hidden_shape); `strokes` (geometry 2 only) draws thin bars as stroked
-    lines (bar_line).
+    lines (bar_line); `corners` (with tidy) draws rounded corners as exact
+    circular arcs (round_arcs), more freely in parts the model marks.
 
     Returns {"colors", "outlines", "transparent", "tolerance", "size",
     "residual", "flat", "alpha"}; "flat" is False for shading, gradients, and
@@ -1093,7 +1307,7 @@ def measure(image, geometry=1, tidy=False, strokes=False):
     count = int(opaque.sum())
     result = {"colors": [], "outlines": [], "transparent": True, "tolerance": TOLERANCES[0],
               "size": (width, height), "residual": 0.0, "flat": True, "geometry": geometry, "tidy": tidy,
-              "strokes": strokes}
+              "strokes": strokes, "corners": corners}
     if not count:
         return result
     pixels = rgba[:, :, :3][opaque].astype(np.float32)
@@ -1359,6 +1573,24 @@ def read_plan(plan, measured):
     return parts, owner, notes
 
 
+def round_regions(plan, measured):
+    """Region ids the model says are designed with round corners: its "round_corners" list.
+
+    Entries may be part ids from the same reply or region ids; anything else
+    is ignored. Only geometry 2 with tidy and corners asks for the list.
+    """
+    names = plan.get("round_corners") if isinstance(plan, dict) else None
+    if not isinstance(names, list):
+        return set()
+    names = {name for name in names if isinstance(name, str)}
+    known = {outline["id"] for outline in measured["outlines"] if not outline["hole_of"]}
+    marked = names & known
+    for entry in plan.get("parts") or []:
+        if isinstance(entry, dict) and entry.get("id") in names and isinstance(entry.get("outlines"), list):
+            marked.update(value for value in entry["outlines"] if value in known)
+    return marked
+
+
 def transparent_inside(contour, alpha):
     """Whether a hole contains transparent pixels, so it must stay a hole."""
     height, width = alpha.shape
@@ -1404,7 +1636,15 @@ def assemble(measured, plan, title=None, automatic=False):
             holes.setdefault(outline["hole_of"], []).append(outline)
     regions = [outline for outline in measured["outlines"] if not outline["hole_of"]]
 
-    fit = fit_closed_tidy if measured.get("geometry", 1) >= 2 and measured.get("tidy") else fit_closed
+    marked = round_regions(plan, measured)
+    if measured.get("geometry", 1) >= 2 and measured.get("tidy"):
+        def fit(contour, key=None):
+            if not measured.get("corners"):
+                return fit_closed_tidy(contour)
+            return fit_closed_tidy(contour, "marked" if key in marked else "auto")
+    else:
+        def fit(contour, key=None):
+            return fit_closed(contour)
     nodes = {}
     covered = {}  # region id -> holes painted over by later regions
     transparent_holes = {}  # region id -> holes that show the transparent background
@@ -1420,7 +1660,8 @@ def assemble(measured, plan, title=None, automatic=False):
             if rotate:
                 node["rotate"] = rotate
         else:
-            data = " ".join([fit(region["contour"]), *(fit(hole["contour"]) for hole in kept)])
+            data = " ".join([fit(region["contour"], region["id"]),
+                             *(fit(hole["contour"], region["id"]) for hole in kept)])
             if kept:
                 style["fill-rule"] = "evenodd"
             node = {"style": style, "geometry": {"type": "path", "d": data}}
@@ -1509,7 +1750,7 @@ def assemble(measured, plan, title=None, automatic=False):
                 geometry, rotate = shape_geometry(contour)
                 nodes[key] = {"style": style, "geometry": geometry, **({"rotate": rotate} if rotate else {})}
                 continue
-            data = " ".join([fit(contour), *(fit(hole["contour"]) for hole in transparent_holes[key])])
+            data = " ".join([fit(contour, key), *(fit(hole["contour"], key) for hole in transparent_holes[key])])
             if transparent_holes[key]:
                 style["fill-rule"] = "evenodd"
             nodes[key] = {"style": style, "geometry": {"type": "path", "d": data}}
@@ -2111,7 +2352,8 @@ def outlined_shapes(measured, order, outlines, nodes, changed, transparent_holes
         rest = rest > 0
         rest = (rest | (cv2.dilate(rest.astype(np.uint8), disk).astype(bool) & covered & (silhouette > 0))).astype(np.uint8)
         contours, _ = cv2.findContours(rest, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
-        fit = fit_closed_tidy if measured.get("tidy") else fit_closed
+        rounding = "auto" if measured.get("corners") else None
+        fit = (lambda points: fit_closed_tidy(points, rounding)) if measured.get("tidy") else fit_closed
         width_px, height_px = measured["size"]
         pieces = [fit(to_border(outset((contour.reshape(-1, 2).astype(np.float64) + 0.5) / factor, 0.5 / factor, False),
                                 width_px, height_px, factor))
