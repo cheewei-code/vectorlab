@@ -71,6 +71,9 @@ TIDY_PARALLEL = 1.5     # Lines of one region within this many degrees are made 
 TIDY_AXIS = 1.0         # Directions within this many degrees of horizontal or vertical are snapped.
 TIDY_SNAP_DEVIATION = 1.25  # A snapped line must stay this close to its traced points.
 TIDY_JOIN = 3.0         # Lines whose ends are this close meet at their exact intersection.
+TIDY_TURN = 1.5         # Most a straight stretch may turn end to end, in degrees: more is a gentle arc.
+TIDY_FILLET = 20        # Curves this short between two unjoined lines are one rounded corner.
+TIDY_END = 0.35         # A line end whose points stray this far from the line is curving away; it is trimmed.
 HIDDEN_MIN_POINTS = 40  # Fewest visible outline points that can show a partly covered shape.
 HIDDEN_MIN_VISIBLE = 0.25  # Least share of a partly covered outline that must be visible.
 HIDDEN_SLACK = 4        # Source pixels a whole shape may miss, or add where nothing hides it.
@@ -758,6 +761,53 @@ def window_lines(points, size):
     return (rms <= TIDY_RMS) & (deviation <= TIDY_DEVIATION) & (sagitta <= TIDY_SAGITTA)
 
 
+def turn(points):
+    """Degrees a run turns end to end if it is part of an arc: 8 x sagitta / length.
+
+    The sagitta of a fitted parabola alone lets long chords of a gentle arc
+    pass as lines, and a chain of such chords turns a smooth curve into a
+    polygon. Total turning is what the eye sees at the joins.
+    """
+    *_, sagitta = line_fit(points)
+    length = max(float(np.linalg.norm(points[-1] - points[0])), 1e-6)
+    return math.degrees(8 * sagitta / length)
+
+
+def trim_line(points, start, end, minimum):
+    """(start, end) of a straight run with its curving ends removed and its turn within TIDY_TURN.
+
+    Lines grow while they stay within TIDY_DEVIATION, so they run a little
+    way into a rounded corner; joined at their intersection, that corner
+    would turn sharp. Each end is trimmed while its last pixel strays more
+    than TIDY_END from the line, then the run is shortened until it turns no
+    more than TIDY_TURN (a chord of a gentle arc never gets that far).
+    """
+    tail = max(2, int(1 / SPACING))
+    for _ in range(int(6 / SPACING)):
+        if end - start < minimum:
+            return start, end
+        centre, direction, *_ = line_fit(points[start:end + 1])
+        normal = np.array([-direction[1], direction[0]])
+        head = float(np.abs((points[start:start + tail] - centre) @ normal).mean())
+        foot = float(np.abs((points[end - tail + 1:end + 1] - centre) @ normal).mean())
+        if max(head, foot) <= TIDY_END:
+            break
+        if head >= foot:
+            start += 1
+        else:
+            end -= 1
+    if turn(points[start:end + 1]) <= TIDY_TURN:
+        return start, end
+    good, bad = start, end
+    while bad - good > 1:
+        middle = (good + bad) // 2
+        if middle - start < minimum or turn(points[start:middle + 1]) <= TIDY_TURN:
+            good = middle
+        else:
+            bad = middle
+    return start, good
+
+
 def tidy_lines(points, found):
     """Straight edges of a closed contour: [{"start", "end", "centre", "direction"}], indices into points.
 
@@ -792,7 +842,8 @@ def tidy_lines(points, found):
                 good = middle
             else:
                 bad = middle
-        if good - start >= long or at_corner(start) or at_corner(good):
+        start, good = trim_line(points, start, good, minimum)
+        if good - start >= minimum and (good - start >= long or at_corner(start) or at_corner(good)):
             centre, direction, *_ = line_fit(points[start:good + 1])
             lines.append({"start": start, "end": good, "centre": centre, "direction": direction})
             start = good + 1
@@ -851,6 +902,36 @@ def snap_lines(lines, points):
                 apply(lines[index], mean)
 
 
+def fillet(run, start, end):
+    """One cubic for a rounded corner between two lines, or None when one does not fit.
+
+    start and end are the unit tangents leaving run[0] and arriving at run[-1].
+    The handles are capped at the point where the two lines would meet, so
+    the curve never bulges past the corner and hooks back onto a line; a
+    free least-squares fit of a short corner often does.
+    """
+    first, last = run[0], run[-1]
+    cross = start[0] * end[1] - start[1] * end[0]
+    if abs(cross) < 1e-3:
+        return None
+    delta = last - first
+    reach = (delta[0] * end[1] - delta[1] * end[0]) / cross   # first + reach * start = corner
+    back = (delta[0] * start[1] - delta[1] * start[0]) / cross  # last - back * end = corner
+    if reach <= 0 or back <= 0:
+        return None
+    steps = np.linalg.norm(np.diff(run, axis=0), axis=1)
+    parameters = np.concatenate([[0], np.cumsum(steps)]) / max(steps.sum(), 1e-9)
+    control = None
+    for _ in range(4):
+        control = fit_bezier(run, start, -end, parameters)
+        first_handle = float(np.clip((control[1] - first) @ start, 0.05 * reach, reach))
+        last_handle = float(np.clip((last - control[2]) @ end, 0.05 * back, back))
+        control = np.array([first, first + start * first_handle, last - end * last_handle, last])
+        parameters = reparameterize(run, control, parameters)
+    errors = np.linalg.norm(bezier(control, parameters) - run, axis=1)
+    return control if errors.max() <= 1.5 * FIT_ERROR else None
+
+
 def fit_closed_tidy(points):
     """Like fit_closed, but straight edges become exact lines and meet at exact corners.
 
@@ -877,12 +958,19 @@ def fit_closed_tidy(points):
         return line["centre"] + ((point - line["centre"]) @ line["direction"]) * line["direction"]
 
     for line in lines:
+        # line_fit's direction has an arbitrary sign; the curves after a line
+        # leave along it, so it must point the way the outline runs.
+        if (raw[line["end"]] - raw[line["start"]]) @ line["direction"] < 0:
+            line["direction"] = -line["direction"]
         line["a"], line["b"] = project(line, raw[line["start"]]), project(line, raw[line["end"]])
-    join = int(TIDY_JOIN / SPACING)
+    join, near = int(TIDY_JOIN / SPACING), int(2 / SPACING)
     for number, line in enumerate(lines):
         following = lines[(number + 1) % len(lines)]
         gap = (following["start"] - line["end"]) % count
         if gap > join or line is following:
+            continue
+        # Only a traced corner becomes an exact point; a small rounded corner stays a curve.
+        if not any((corner - line["end"] + near) % count <= gap + 2 * near for corner in found):
             continue
         d1, d2 = line["direction"], following["direction"]
         cross = d1[0] * d2[1] - d1[1] * d2[0]
@@ -893,7 +981,6 @@ def fit_closed_tidy(points):
         if np.linalg.norm(corner - line["b"]) <= TIDY_JOIN and np.linalg.norm(corner - following["a"]) <= TIDY_JOIN:
             line["b"] = following["a"] = corner
 
-    smoothed = smooth(raw, SMOOTHING / SPACING, True)
     step = max(2, int(2 / SPACING))
     commands = [f"M{fmt(lines[0]['a'][0])} {fmt(lines[0]['a'][1])}"]
 
@@ -916,19 +1003,30 @@ def fit_closed_tidy(points):
             commands.append(f"L{fmt(following['a'][0])} {fmt(following['a'][1])}")
             continue
         # The curve between two lines, split at any sharp corner inside it.
-        inner = [position for position, index in enumerate(indices[1:-1], 1) if index in found]
+        # A short curve between two lines is a rounded corner: one fillet that leaves
+        # both lines tangentially, even where the corner test fired on its tight turn.
+        fillet_gap = len(indices) <= TIDY_FILLET / SPACING
+        inner = [] if fillet_gap else [position for position, index in enumerate(indices[1:-1], 1) if index in found]
         cuts = [0, *inner, len(indices) - 1]
         for piece, (begin, finish) in enumerate(zip(cuts, cuts[1:])):
-            run = smoothed[indices[begin:finish + 1]].copy()
+            # Smoothed on its own with its ends pinned (on the lines, or at a corner):
+            # smoothing the whole loop pulls a tight corner inward, and a curve forced
+            # back onto the line from there hooks.
+            run = raw[indices[begin:finish + 1]].copy()
             if piece == 0:
                 run[0] = line["b"]
             if piece == len(cuts) - 2:
                 run[-1] = following["a"]
+            run = smooth(run, SMOOTHING / SPACING, False)
             if len(run) < 4:
                 commands.append(f"L{fmt(run[-1][0])} {fmt(run[-1][1])}")
                 continue
             start = line["direction"] if piece == 0 else unit(run[min(step, len(run) - 1)] - run[0])
             end = -following["direction"] if piece == len(cuts) - 2 else unit(run[max(len(run) - 1 - step, 0)] - run[-1])
+            corner = fillet(run, start, -end) if len(cuts) == 2 else None
+            if corner is not None:
+                emit_curve(corner)
+                continue
             for control in fit_run(run, start, end):
                 emit_curve(control)
     return " ".join(commands[:-1] if commands[-1] == commands[0].replace("M", "L") else commands) + "Z"

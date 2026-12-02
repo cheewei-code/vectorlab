@@ -90,10 +90,17 @@ Read [docs/ai-in-the-loop.md](docs/ai-in-the-loop.md) before adding any AI featu
    off) `fit_closed_tidy` writes straight stretches as exact lines: a
    stretch is a line when its RMS distance is 0.3 px or less, no point is
    over 1 px off, and a fitted parabola bows 0.25 px or less (noise averages
-   out, a real curve does not), and it is 30 px or longer or ends at a
-   corner, so gentle arcs are not chorded. Lines snap to horizontal and
+   out, a real curve does not), it turns no more than 1.5 degrees end to
+   end (8 x bow / length; a chain of chords would turn a gentle arc into a
+   polygon), and it is 30 px or longer or ends at a corner. Line ends are
+   trimmed where they stray over 0.35 px, so they stop where a rounded
+   corner begins. Line directions point the way the outline runs (the
+   curves after a line leave along it). Lines snap to horizontal and
    vertical within 1 degree and to each other within 1.5 degrees, only while
-   they stay within 1.25 px of the trace, and meet at exact intersections.
+   they stay within 1.25 px of the trace, and meet at exact intersections
+   only where the trace has a corner; otherwise the curve between two lines
+   is one cubic (`fillet`) whose handles stop where the lines would meet, so
+   a rounded corner never bulges or hooks.
    Tidy also completes partly covered regions (`hidden_shape`): outline
    points are visible where they border an earlier region or transparency
    and hidden under later regions or past the canvas edge. A circle,

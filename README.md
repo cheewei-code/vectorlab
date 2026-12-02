@@ -416,7 +416,8 @@ Options:
   - **Straighten lines and complete hidden shapes**: edges that are straight
     apart from tracing noise become exact lines that meet at exact corners,
     lines within a degree of horizontal or vertical are snapped, and nearly
-    parallel lines of one shape are made parallel; curves that really bend
+    parallel lines of one shape are made parallel; rounded corners stay
+    rounded, and curves that really bend, even gently,
     stay curves. A shape partly covered by others (a seat under its outline,
     the hole of a donut chart) becomes a whole rectangle, rounded rectangle,
     circle, or ellipse when one matches what is visible, and changes no
