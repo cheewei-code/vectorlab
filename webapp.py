@@ -257,18 +257,25 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         measured = outlines.measure(source, geometry_version(config)) if uses_outlines(config) else None
+        # Geometry 2 scenes are too long for a model to rewrite in time, so it
+        # gets only the nodes near the area and stubs for the rest.
+        focused = None
+        if geometry_version(config) >= 2:
+            focused = refine.focus_scene(scene, regions if review else [refine.bounds(selection)])
         try:
             if review:
                 images, layout = refine.prepare_review(source, render, regions)
-                prompt = review_prompt(*source.size, scene, layout, round_number, rounds,
-                                       measured and outlines.describe(measured))
+                prompt = review_prompt(*source.size, focused or scene, layout, round_number, rounds,
+                                       measured and outlines.describe(measured), focused is not None)
                 revised, model = review_scene(config, prompt, images, *source.size, timeout)
             else:
                 images, layout = refine.prepare(source, render, selection)
-                prompt = refine_prompt(*source.size, scene, refine.prompt_points(selection),
+                prompt = refine_prompt(*source.size, focused or scene, refine.prompt_points(selection),
                                        refine.bounds(selection), instruction, layout,
-                                       measured and outlines.describe(measured, layout["crop"]))
+                                       measured and outlines.describe(measured, layout["crop"]), focused is not None)
                 revised, model = refine_scene(config, prompt, images, *source.size)
+            if focused is not None:
+                revised = refine.restore_focus(scene, focused, revised)
             svg = render_scene(revised)
             notes = clean_background(revised, source)
             if notes:

@@ -146,7 +146,12 @@ Read [docs/ai-in-the-loop.md](docs/ai-in-the-loop.md) before adding any AI featu
 5. **Self-review keeps a revision only when edge match improves**, and any
    failure returns the best valid version. Calls are bounded: 240 s for
    generation, 180 s per review call, and no review round starts after 8
-   minutes.
+   minutes. For geometry 2 connections, refine and review send a focused
+   scene (`refine.focus_scene`): nodes away from the selection or review
+   boxes are stubs `{"id", "unchanged": true}`, and `refine.restore_focus`
+   puts the originals back, re-inserting any stub the reply drops. A traced
+   geometry 2 scene is about 20,000 tokens; asking for all of it back ran
+   past the time limit. Unfocused prompts are unchanged.
 6. **Precise Trace is the same engine without the model.** The `precise`
    connection (web) and `--mode precise` (CLI) use `outlines.automatic_plan`:
    one `fill-<hex>` part per colour, children named `circle-N`, `ellipse-N`,
