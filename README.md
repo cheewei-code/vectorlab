@@ -184,6 +184,10 @@ and Precise Trace are available offline from the start. The line under the
 dropdown says what the selected option is best for and whether it can refine. Use `--port` if 8765 is
 already in use.
 
+To try another connection or other options on the same image, change them and
+click **Regenerate SVG**. The current result stays on screen until the new one
+is ready, a failed run leaves it unchanged, and **Undo** brings it back.
+
 ### Navigate the previews
 
 The Original and Vector output previews are linked views of the same image.
