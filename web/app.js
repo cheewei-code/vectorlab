@@ -79,6 +79,12 @@ function setBusy(value) {
   updateControls();
 }
 
+// After a result exists, the same button runs again with the chosen
+// connection and options, so it says so.
+function labelGenerate() {
+  generateButton.firstChild.textContent = current || candidate ? "Regenerate SVG " : "Generate SVG ";
+}
+
 /* ---------- Output, candidate, and history ---------- */
 
 function svgUrl(svg) {
@@ -125,6 +131,7 @@ function refreshOutput() {
     download.tabIndex = -1;
   }
   el("copy").disabled = !exportable;
+  labelGenerate();
   showScore();
   ensureScore(current);
   ensureScore(candidate);
@@ -449,9 +456,16 @@ async function generate() {
   if (!selected) return;
   const token = imageToken;
   const started = performance.now();
+  // Regenerating (another connection or other options) keeps the accepted
+  // result on screen until the new one arrives, so a failed run loses nothing
+  // and Undo can bring the earlier result back for comparison.
+  const previous = current;
   setBusy(true);
-  resetOutput();
-  reviewLog = [];
+  if (candidate) {
+    candidate = undefined;
+    showingPrevious = false;
+    refreshOutput();
+  }
   status(selected.review ? `Generating with ${selected.label} (then reviewing up to ${selected.review}×)…`
     : `Generating with ${selected.label}…`);
   try {
@@ -464,8 +478,11 @@ async function generate() {
     const result = await response.json().catch(() => ({}));
     if (!response.ok || typeof result.svg !== "string") throw new Error(result.error);
     if (token !== imageToken) return;
+    reviewLog = [];
     setCurrent({svg: result.svg, scene: result.scene || null, method: selected.label, model: result.model || null});
+    if (previous) history = [previous];
     const notes = [...(result.notes || [])];
+    if (previous && !selected.review) notes.push("Undo restores the previous result.");
     if (selected.review && result.scene) {
       const reviewed = await selfReview(selected, token, started);
       if (!reviewed) return;
@@ -473,7 +490,10 @@ async function generate() {
     }
     status(["SVG ready.", ...notes].join(" "));
   } catch (error) {
-    if (token === imageToken) status(error.message || "Generation failed. Try again.", true);
+    if (token === imageToken) {
+      status((error.message || "Generation failed. Try again.")
+        + (previous ? " Your previous result is unchanged." : ""), true);
+    }
   } finally {
     setBusy(false);
   }

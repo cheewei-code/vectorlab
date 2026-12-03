@@ -1,6 +1,7 @@
 """Prepare the images and metadata for refining one selected area of a scene."""
 from io import BytesIO
 import json
+import re
 import math
 
 from PIL import Image, ImageChops, ImageDraw, ImageFont
@@ -208,3 +209,190 @@ def prepare_review(source, render, regions):
         *crops,
     ]
     return images, {"regions": layout, "full_scale": full_scale}
+
+
+# ---------- Focused scenes: send and receive only the nodes an edit can touch ----------
+
+FOCUS_MARGIN = 4  # Source pixels around the edited boxes within which a node counts as touched.
+PATH_TOKEN = re.compile(r"[A-Za-z]|[-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?")
+PATH_ARGUMENTS = {"M": 2, "L": 2, "T": 2, "H": 1, "V": 1, "C": 6, "S": 4, "Q": 4, "A": 7, "Z": 0}
+
+
+def path_box(data):
+    """(x0, y0, x1, y1) around a path's points and control points; arcs add their radius.
+
+    Control points make it a little generous, which only means a node near
+    the edit is sent in full. None when the data cannot be read.
+    """
+    tokens = PATH_TOKEN.findall(data)
+    xs, ys = [], []
+    x = y = start_x = start_y = 0.0
+    command, index = None, 0
+    try:
+        while index < len(tokens):
+            if tokens[index].isalpha():
+                command, index = tokens[index], index + 1
+                if command in "Zz":
+                    x, y = start_x, start_y
+                    continue
+            if command is None or command.upper() not in PATH_ARGUMENTS:
+                return None
+            count = PATH_ARGUMENTS[command.upper()]
+            values = [float(value) for value in tokens[index:index + count]]
+            if len(values) < count:
+                return None
+            index += count
+            relative, upper = command.islower(), command.upper()
+            if upper == "H":
+                points = [(values[0] + (x if relative else 0), y)]
+            elif upper == "V":
+                points = [(x, values[0] + (y if relative else 0))]
+            elif upper == "A":
+                end = (values[5] + (x if relative else 0), values[6] + (y if relative else 0))
+                reach = max(abs(values[0]), abs(values[1]))
+                points = [(x - reach, y - reach), (x + reach, y + reach), end]
+            else:
+                points = [(values[i] + (x if relative else 0), values[i + 1] + (y if relative else 0))
+                          for i in range(0, count, 2)]
+            xs += [point[0] for point in points]
+            ys += [point[1] for point in points]
+            x, y = points[-1]
+            if upper == "M":
+                start_x, start_y = x, y
+                command = "l" if relative else "L"
+    except (ValueError, IndexError):
+        return None
+    return (min(xs), min(ys), max(xs), max(ys)) if xs else None
+
+
+def geometry_box(shape):
+    """(x0, y0, x1, y1) of one scene geometry, or None when unknown."""
+    kind = shape.get("type")
+    try:
+        if kind == "rect":
+            return shape["x"], shape["y"], shape["x"] + shape["width"], shape["y"] + shape["height"]
+        if kind == "circle":
+            return shape["cx"] - shape["r"], shape["cy"] - shape["r"], shape["cx"] + shape["r"], shape["cy"] + shape["r"]
+        if kind == "ellipse":
+            return shape["cx"] - shape["rx"], shape["cy"] - shape["ry"], shape["cx"] + shape["rx"], shape["cy"] + shape["ry"]
+        if kind == "line":
+            return (min(shape["x1"], shape["x2"]), min(shape["y1"], shape["y2"]),
+                    max(shape["x1"], shape["x2"]), max(shape["y1"], shape["y2"]))
+        if kind == "path":
+            return path_box(shape["d"])
+    except (KeyError, TypeError, ValueError):
+        return None
+    return None
+
+
+def node_box(node, definitions):
+    """Box of a leaf node, widened by its stroke and turned by its rotation; None when unknown."""
+    shape = node.get("geometry") or definitions.get(node.get("ref"))
+    box = geometry_box(shape) if isinstance(shape, dict) else None
+    if box is None:
+        return None
+    pad = float((node.get("style") or {}).get("stroke-width", 0)) / 2
+    x0, y0, x1, y1 = box[0] - pad, box[1] - pad, box[2] + pad, box[3] + pad
+    if "rotate" in node:
+        angle, cx, cy = node["rotate"]
+        cos, sin = math.cos(math.radians(angle)), math.sin(math.radians(angle))
+        corners = [(cx + (px - cx) * cos - (py - cy) * sin, cy + (px - cx) * sin + (py - cy) * cos)
+                   for px in (x0, x1) for py in (y0, y1)]
+        x0, y0 = min(c[0] for c in corners), min(c[1] for c in corners)
+        x1, y1 = max(c[0] for c in corners), max(c[1] for c in corners)
+    return x0, y0, x1, y1
+
+
+def focus_scene(scene, boxes):
+    """The scene with every node away from `boxes` written as {"id", "unchanged": true}, or None.
+
+    A model asked to return a whole traced scene rewrites tens of thousands
+    of tokens of path data and runs out of time. Nodes it cannot touch are
+    sent as stubs, which restore_focus puts back exactly. None when a node
+    has no id or an unknown box, or when nothing would be left out.
+    """
+    definitions = scene.get("definitions", {})
+    stubbed = 0
+
+    def overlaps(box):
+        return any(box[0] <= b[2] + FOCUS_MARGIN and box[2] >= b[0] - FOCUS_MARGIN
+                   and box[1] <= b[3] + FOCUS_MARGIN and box[3] >= b[1] - FOCUS_MARGIN for b in boxes)
+
+    def focus(nodes):
+        nonlocal stubbed
+        result, touched = [], False
+        for node in nodes:
+            if not isinstance(node.get("id"), str):
+                raise LookupError
+            if "children" in node:
+                children, inside = focus(node["children"])
+                result.append({**node, "children": children} if inside else {"id": node["id"], "unchanged": True})
+            else:
+                box = node_box(node, definitions)
+                if box is None:
+                    raise LookupError
+                inside = overlaps(box)
+                result.append(node if inside else {"id": node["id"], "unchanged": True})
+            stubbed += not inside
+            touched = touched or inside
+        return result, touched
+
+    try:
+        layers, _ = focus(scene["layers"])
+    except LookupError:
+        return None
+    return {**scene, "layers": layers} if stubbed else None
+
+
+def restore_focus(scene, focused, reply):
+    """The full scene from a reply to `focused` (focus_scene): stubs become the original nodes.
+
+    Nodes sent as stubs that the reply leaves out are put back after the node
+    they followed, so an edit never deletes anything outside the selection.
+    """
+    if not isinstance(reply, dict) or not isinstance(reply.get("layers"), list):
+        return reply
+
+    def restore(nodes, originals):
+        by_id = {node["id"]: node for node in originals}
+        result, seen = [], set()
+        for node in nodes:
+            if not isinstance(node, dict):
+                result.append(node)
+                continue
+            identifier = node.get("id")
+            if node.get("unchanged") is True:
+                if identifier in by_id and identifier not in seen:
+                    result.append(by_id[identifier])
+                    seen.add(identifier)
+                continue
+            original = by_id.get(identifier)
+            if original and "children" in original and isinstance(node.get("children"), list):
+                node = {**node, "children": restore(node["children"], original["children"])}
+            result.append(node)
+            seen.add(identifier)
+        # Stubs the reply dropped: re-insert each after its original predecessor.
+        for position, original in enumerate(originals):
+            if original["id"] in seen:
+                continue
+            place = 0
+            for earlier in reversed(originals[:position]):
+                found = next((i for i, n in enumerate(result) if isinstance(n, dict) and n.get("id") == earlier["id"]), None)
+                if found is not None:
+                    place = found + 1
+                    break
+            if original["id"] in sent_stubs:
+                result.insert(place, original)
+                seen.add(original["id"])
+        return result
+
+    def stubs(nodes):
+        for node in nodes:
+            if node.get("unchanged") is True:
+                yield node["id"]
+            yield from stubs(node.get("children", []))
+
+    sent_stubs = set(stubs(focused["layers"]))
+    return {**reply, "layers": restore(reply["layers"], scene["layers"]),
+            **({"definitions": scene["definitions"]} if "definitions" in scene and "definitions" not in reply else {}),
+            **({"clips": scene["clips"]} if "clips" in scene and "clips" not in reply else {})}

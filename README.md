@@ -184,6 +184,10 @@ and Precise Trace are available offline from the start. The line under the
 dropdown says what the selected option is best for and whether it can refine. Use `--port` if 8765 is
 already in use.
 
+To try another connection or other options on the same image, change them and
+click **Regenerate SVG**. The current result stays on screen until the new one
+is ready, a failed run leaves it unchanged, and **Undo** brings it back.
+
 ### Navigate the previews
 
 The Original and Vector output previews are linked views of the same image.
@@ -255,7 +259,10 @@ connection, so after Precise Trace, choose an AI connection before refining.
 The selected connection receives the original image, a browser render of the
 current SVG, enlarged crops of both around the selection with the outline drawn
 in magenta, the current scene, the selection in source-image pixels, and your
-instruction. Transparent areas are shown as a checkerboard. The revised scene
+instruction. Transparent areas are shown as a checkerboard. With `"geometry": 2`
+the scene is sent focused: shapes away from the selection are sent as their
+ids only and restored exactly afterwards, so the reply stays short enough to
+finish in time and nothing outside the selection can change. The revised scene
 is validated and rendered like a generated one. If the request or validation
 fails, the current result stays as it was. Copy and download stay disabled
 while a candidate is waiting for review.
